@@ -20,6 +20,17 @@ pub struct Sandbox {
     #[serde(rename = "type", default)]
     pub size: Option<String>,
     pub stopped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When Boat stops it on its own; none without a lifetime or while stopped.
+    pub archive_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub ttl_seconds: Option<u64>,
+}
+
+impl Sandbox {
+    /// When Boat stops it on its own, for a trial lifetime this app set. One the user set
+    /// themselves is theirs to keep.
+    pub fn trial_deadline(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.archive_after.filter(|_| self.ttl_seconds == Some(TRIAL_TTL_SECS))
+    }
 }
 
 /// A sandbox as `boat list` describes it, for sandboxes t3boat shows but does not manage.
@@ -78,7 +89,7 @@ pub struct SignIn {
 /// Boat's answer when a free trial asks for a sandbox without auto-stop.
 const TRIAL_REFUSAL: &str = "trial_auto_stop_required";
 /// The longest auto-stop Boat's free trial allows (2 hours); `watchdog.mjs` renews it.
-const TRIAL_TTL_SECS: &str = "7200";
+const TRIAL_TTL_SECS: u64 = 7200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resume {
@@ -166,7 +177,8 @@ impl Boat {
             return Ok(out);
         }
         tracing::info!("Boat trial: boat {} with a {TRIAL_TTL_SECS} s auto-stop", args[0]);
-        self.output(&[args, &["--ttl", TRIAL_TTL_SECS]].concat(), timeout).await
+        let ttl = TRIAL_TTL_SECS.to_string();
+        self.output(&[args, &["--ttl", &ttl]].concat(), timeout).await
     }
 
     pub async fn create(&self, name: &str, size: &str, snapshot: Option<&str>) -> Result<String> {
@@ -176,8 +188,7 @@ impl Boat {
         if !ok {
             bail!("boat new failed: {}", said(&stdout, &stderr));
         }
-        let out = stdout;
-        let v = Self::last_json(&out)?;
+        let v = Self::last_json(&stdout)?;
         let id = v["id"].as_str().ok_or_else(|| anyhow!("boat new returned no id"))?;
         Ok(id.to_owned())
     }
@@ -245,6 +256,13 @@ impl Boat {
         let v = Self::last_json(&self.run(&["snapshots"], Duration::from_secs(20)).await?)?;
         let named: Vec<Named> = serde_json::from_value(v["named"].clone())?;
         Ok(named.into_iter().map(|n| n.name).collect())
+    }
+
+    /// Resets a trial sandbox's lifetime to the longest. Only from here: the sandbox's own key
+    /// can't extend it.
+    pub async fn extend_trial(&self, id: &str) -> Result<()> {
+        let ttl = TRIAL_TTL_SECS.to_string();
+        self.run(&["extend", id, "--ttl", &ttl], Duration::from_secs(20)).await.map(drop)
     }
 
     pub async fn delete(&self, id: &str) -> Result<()> {
@@ -418,7 +436,7 @@ pub(crate) fn path_str(path: &Path) -> Result<&str> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::Tunnel;
+    use super::{Boat, Resume, Sandbox, Tunnel};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -455,5 +473,81 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!alive(&pid), "the child of the CLI ends with the tunnel");
+    }
+
+    const TRIAL_BOAT: &str = r#"#!/bin/sh
+d=$(dirname "$0"); shift
+echo "$*" >> "$d/log"
+case " $* " in
+  *" --no-auto-stop "*) [ -f "$d/trial" ] || [ -f "$d/down" ] || { echo '{"id":"bx_new"}'; exit 0; }
+    [ -f "$d/down" ] && { echo 'Boat is down' >&2; exit 1; }
+    echo '{"code":"trial_auto_stop_required","error":"Set a TTL of 2 hours or less"}' >&2; exit 1 ;;
+  *" --ttl 7200 "*) echo '{"id":"bx_new"}' ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    fn fake_boat(name: &str, flag: Option<&str>) -> (Boat, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("t3boat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("boat");
+        std::fs::write(&bin, TRIAL_BOAT).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(flag) = flag {
+            std::fs::write(dir.join(flag), "").unwrap();
+        }
+        (Boat::at(bin), dir)
+    }
+
+    fn calls(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn trial_accounts_get_the_longest_ttl_instead_of_no_auto_stop() {
+        let (boat, dir) = fake_boat("trial", Some("trial"));
+        assert_eq!(boat.create("m", "default", None).await.unwrap(), "bx_new");
+        assert_eq!(boat.resume("bx_new", "small").await.unwrap(), Resume::Resumed);
+        assert_eq!(
+            calls(&dir),
+            [
+                "new --name m --type default --no-auto-stop",
+                "new --name m --type default --ttl 7200",
+                "resume bx_new --type small --no-auto-stop",
+                "resume bx_new --type small --ttl 7200",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn paid_accounts_and_other_failures_never_fall_back_to_a_ttl() {
+        let (paid, dir) = fake_boat("paid", None);
+        assert_eq!(paid.create("m", "large", None).await.unwrap(), "bx_new");
+        assert_eq!(calls(&dir), ["new --name m --type large --no-auto-stop"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (down, dir) = fake_boat("down", Some("down"));
+        let err = down.create("m", "default", None).await.unwrap_err().to_string();
+        assert!(err.contains("Boat is down"), "{err}");
+        assert_eq!(calls(&dir), ["new --name m --type default --no-auto-stop"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_trial_lifetime_this_app_sets_is_renewed() {
+        let ends = "2026-11-24T12:00:00Z".parse().unwrap();
+        let sandbox = |ttl_seconds| Sandbox {
+            id: "bx_1".into(),
+            state: "running".into(),
+            size: None,
+            stopped_at: None,
+            archive_after: Some(ends),
+            ttl_seconds,
+        };
+        assert_eq!(sandbox(Some(7200)).trial_deadline(), Some(ends));
+        assert_eq!(sandbox(None).trial_deadline(), None);
+        assert_eq!(sandbox(Some(3600)).trial_deadline(), None);
     }
 }
