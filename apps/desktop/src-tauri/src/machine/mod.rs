@@ -6,6 +6,7 @@ mod connect;
 mod disk;
 mod link;
 pub mod ports;
+pub mod login;
 pub mod projects;
 pub mod provision;
 pub mod signin;
@@ -233,6 +234,8 @@ pub struct MachineRuntime {
     ports: ports::Ports,
     /// The machine's T3 version the user was last told is ahead of this computer's.
     warned_ahead: Mutex<Option<String>>,
+    /// The browser sign-in t3boat runs there.
+    login: Mutex<Option<login::Login>>,
 }
 
 impl MachineRuntime {
@@ -264,6 +267,7 @@ impl MachineRuntime {
             adding: Mutex::new(Vec::new()),
             ports: ports::Ports::default(),
             warned_ahead: Mutex::new(None),
+            login: Mutex::new(None),
         };
         if let Some(shell) = shell {
             this.set_projects_from(&shell);
