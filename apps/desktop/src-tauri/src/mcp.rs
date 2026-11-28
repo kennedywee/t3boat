@@ -402,7 +402,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         }
         Call::WakeMachine { machine } => {
             let m = app.machine(&machine)?;
-            m.ensure_awake().await?;
+            m.ensure_awake("an agent's wake_machine").await?;
             format!("{} is awake.", m.record().name)
         }
         Call::SleepMachine { machine } => {
@@ -439,7 +439,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             let on = on.unwrap_or(true);
             if on {
-                m.ensure_awake().await?;
+                m.ensure_awake("forwarding ports").await?;
             }
             let ports = match ports {
                 Some(ports) => ports,

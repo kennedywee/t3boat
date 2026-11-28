@@ -130,7 +130,7 @@ impl MachineRuntime {
         if let Some(port) = ports.iter().find(|p| **p == 0) {
             bail!("{port} is not a port");
         }
-        self.ensure_awake().await?;
+        self.ensure_awake("forwarding ports").await?;
         // Added to the list as it is now: another change may have run during the wake.
         let mut fits = true;
         self.update_record(|m| {
@@ -165,7 +165,7 @@ impl MachineRuntime {
     /// machine: Boat changes a link only on a running one. Taking it away keeps its token, so
     /// a later link is the same address.
     pub async fn set_link(&self, port: u16, on: bool) -> Result<Option<String>> {
-        self.ensure_awake().await?;
+        self.ensure_awake("a Boat link").await?;
         let (boat, id) = (&self.shared.boat, self.sandbox_id());
         if !on {
             boat.exec_ok(&id, &format!("host hide {port}"), 30).await?;
@@ -259,11 +259,11 @@ impl MachineRuntime {
                     Some(_) = relays.join_next() => {}
                     accepted = listener.accept() => {
                         let (Ok((mut client, _)), Some(machine)) = (accepted, machine.upgrade()) else { return };
-                        machine.used();
+                        machine.stay_awake();
                         let machine = Arc::downgrade(&machine);
                         relays.spawn(async move {
                             if let Ok(mut remote) = TcpStream::connect(("127.0.0.1", tunnel)).await {
-                                let used = || machine.upgrade().iter().for_each(MachineRuntime::used);
+                                let used = || machine.upgrade().iter().for_each(MachineRuntime::stay_awake);
                                 let _ = relay(&mut client, &mut remote, used).await;
                             }
                         });
