@@ -57,7 +57,8 @@ const CLIENTS: { id: McpClient; name: string }[] = [
 
 interface Props {
   state: UiState;
-  onSave: (s: Settings) => void;
+  /** rejects once the caller showed the error */
+  onSave: (s: Settings) => Promise<void>;
   /** never rejects; errors are shown by the caller */
   onAddMcp: (client: McpClient) => Promise<void>;
   /** never rejects; resolves once signed in or given up */
@@ -78,9 +79,9 @@ export function SettingsView({
   onQuit,
   onBack,
 }: Props) {
-  // optimistic copy; the next "state" event is the source of truth
-  const [s, setS] = useState(state.settings);
-  useEffect(() => setS(state.settings), [state.settings]);
+  // optimistic while saving; the backend sends the new state before the save resolves
+  const [saving, setSaving] = useState<Settings | null>(null);
+  const s = saving ?? state.settings;
 
   // hidden by default so screen recordings don't leak the email
   const [showEmail, setShowEmail] = useState(false);
@@ -105,8 +106,10 @@ export function SettingsView({
 
   const change = (p: Partial<Settings>) => {
     const next = { ...s, ...p };
-    setS(next);
-    onSave(next);
+    setSaving(next);
+    // either way the props now hold the latest confirmed settings
+    const done = () => setSaving(null);
+    onSave(next).then(done, done);
   };
 
   return (
@@ -123,6 +126,7 @@ export function SettingsView({
             role="switch"
             className="switch"
             checked={s.startAtLogin}
+            disabled={saving !== null}
             onChange={(e) => change({ startAtLogin: e.target.checked })}
           />
         </label>

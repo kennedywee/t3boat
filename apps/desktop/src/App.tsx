@@ -227,7 +227,12 @@ function Ready({ state, toast }: { state: UiState; toast: (t: string, tone?: "er
       ) : view === "settings" ? (
         <SettingsView
           state={state}
-          onSave={(settings) => call("update_settings", { settings }).catch((e) => toast(errorText(e)))}
+          onSave={(settings) =>
+            call("update_settings", { settings }).catch((e) => {
+              toast(errorText(e));
+              throw e;
+            })
+          }
           onConnectUploads={() => call("connect_github_uploads", undefined).catch((e) => toast(errorText(e)))}
           onGithubEverything={(on) => call("set_github_everything", { on }).catch((e) => toast(errorText(e)))}
           onDisconnectUploads={() =>
