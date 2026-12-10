@@ -90,7 +90,12 @@ for rc in "$HOME/.profile" "$HOME/.bashrc"; do
 done
 
 # t3boat retries it by itself: a failure here must not fail the machine.
-bash "$here/gh-uploads.sh" || echo "GitHub uploads not set up yet" >&2
+# Live upgrades skip apt (which can take minutes and block the drain ack); the loop runs `upgrade`.
+if [ "$live" = 1 ]; then
+  bash "$here/gh-uploads.sh" apply || echo "GitHub uploads not set up yet" >&2
+else
+  bash "$here/gh-uploads.sh" || echo "GitHub uploads not set up yet" >&2
+fi
 unset T3BOAT_GH_UPLOAD_TOKEN
 
 # Boat's Claude credential (Agents & Proxying) reaches login shells only: Boat keeps it in

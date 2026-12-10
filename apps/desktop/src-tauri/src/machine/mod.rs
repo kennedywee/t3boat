@@ -618,24 +618,38 @@ impl MachineRuntime {
     /// wake up: the run loop applies them live.
     async fn upgrade_on_resume(&self, desktop_version: tokio::task::JoinHandle<Result<String>>, restored: bool) -> Result<()> {
         let version = desktop_version.await.context("reading T3 Code's version")??;
-        if version == self.record().t3_version {
+        // Another computer may have moved the machine to a newer T3 version while this one was
+        // away; learn it before deciding whether to upgrade or return early.
+        if let Ok(s) = self.watchdog_get("/status").await {
+            self.learn_t3_version(&s);
+        }
+        if !restored && version == self.record().t3_version {
             return Ok(());
         }
         // T3 serves now and may have started work on its own, or an agent waits on the user;
         // restarting it would kill that. A restored machine booted fresh from its snapshot:
-        // nothing to kill, and the upgrade drops the snapshot's stale chats.
-        if !restored && self.watchdog_get("/status?fresh").await.is_ok_and(|s| s.busy || s.waiting_threads > 0) {
-            tracing::info!("{} is busy: T3 upgrade deferred to the next wake", self.id());
-            return Ok(());
+        // nothing to kill, and the upgrade updates its scripts, sandbox id and T3 version.
+        if !restored && let Ok(s) = self.watchdog_get("/status?fresh").await {
+            self.learn_t3_version(&s);
+            if s.busy || s.waiting_threads > 0 {
+                tracing::info!("{} is busy: T3 upgrade deferred to the next wake", self.id());
+                return Ok(());
+            }
         }
         self.upgrade(Some(version)).await
+    }
+
+    /// True when another computer moved the machine to a newer T3 version than this computer has.
+    fn is_ahead_of(record: &Machine, desktop: &str) -> bool {
+        record.t3_set_elsewhere && provision::newer_t3(&record.t3_version, desktop)
     }
 
     /// Downloads the desktop app's T3 version onto the running machine for its next wake. T3 is
     /// neither switched nor restarted.
     async fn stage_upgrade(&self) -> Result<()> {
         let version = self.shared.t3.version().await?;
-        if version != self.record().t3_version {
+        let record = self.record();
+        if version != record.t3_version && !Self::is_ahead_of(&record, &version) {
             provision::stage(&self.shared.boat, &self.sandbox_id(), &version).await?;
         }
         Ok(())
@@ -782,9 +796,7 @@ impl MachineRuntime {
         let extras = self.shared.extras();
         let revision = provision::revision(&extras);
         let record = self.record();
-        let ahead = desktop
-            .as_deref()
-            .is_some_and(|d| record.t3_set_elsewhere && provision::newer_t3(&record.t3_version, d));
+        let ahead = desktop.as_deref().is_some_and(|d| Self::is_ahead_of(&record, d));
         let t3_version = match desktop {
             Some(desktop) if ahead => {
                 if self.warned_ahead.lock().unwrap().replace(record.t3_version.clone()).as_ref() != Some(&record.t3_version) {
@@ -1386,7 +1398,7 @@ impl MachineRuntime {
                                     if !std::mem::replace(&mut overdue_stop_told, true) {
                                         self.shared.notify(
                                             format!("{} didn't go to sleep on its own", self.record().name),
-                                            "t3boat put it to sleep from this Mac. Its own stop failed; with this Mac off it may keep running.",
+                                            "t3boat put it to sleep from this computer. Its own stop failed; with this computer off it may keep running.",
                                         );
                                     }
                                 }
@@ -1468,13 +1480,22 @@ mod wake_tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// A Boat CLI with one sandbox, stopped until resumed. Logs each call; keeps the last script
-    /// run on the machine. Provisioning there answers as `provision.sh` does.
+    /// run on the machine. Provisioning there answers as `provision.sh` does. If `expired` exists
+    /// in the temp dir, `resume` reports `DATA_EXPIRED` so the wake restores from snapshot.
     const BOAT: &str = r#"#!/bin/sh
 d=$(dirname "$0"); shift
 echo "$1" >> "$d/log"
 case "$1" in
-  info) echo "{\"sandbox\":{\"id\":\"bx_a\",\"state\":\"$(cat "$d/state")\"}}" ;;
-  resume) echo running > "$d/state"; echo '{}' ;;
+  info) echo "{\"sandbox\":{\"id\":\"$(cat "$d/sandbox")\",\"state\":\"$(cat "$d/state")\"}}" ;;
+  resume)
+    if [ -f "$d/expired" ]; then
+      echo '{"code":"snapshot_data_expired","error":"disk expired","status":410}' >&2
+      exit 1
+    fi
+    echo running > "$d/state"; echo '{}' ;;
+  new) echo bx_restored > "$d/sandbox"; echo running > "$d/state"; echo '{"id":"bx_restored"}' ;;
+  host) echo "{\"url\":\"$(cat "$d/url")\"}" ;;
+  delete) echo '{}' ;;
   scp) ;;
   exec) printf '%s' "${10}" > "$d/script"; printf '%s\n' '{"exitCode":0,"stdout":"{\"environmentId\":\"env\"}\n"}' ;;
   *) exit 1 ;;
@@ -1482,21 +1503,29 @@ esac
 "#;
 
     /// The machine's T3 server and watchdog on one port: requests as `METHOD /path?query`.
-    async fn serve_machine(busy: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn serve_machine(busy: bool, reported_t3_version: Option<&str>) -> (String, Arc<Mutex<Vec<String>>>) {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
+        let t3_ver = reported_t3_version.map(str::to_owned);
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let seen = seen.clone();
+            let t3_ver = t3_ver.clone();
             async move {
                 seen.lock().unwrap().push(format!("{} {}", req.method(), req.uri()));
                 axum::Json(match req.uri().path() {
                     "/.well-known/t3/environment" => json!({ "environmentId": "env" }),
                     "/api/auth/session" => json!({}),
-                    _ => json!({
-                        "phase": "active", "busy": busy, "workingThreads": 0, "workingSubagents": 0,
-                        "cpuBusy": false, "agentsUnknown": false, "keepAwakeSecs": 0,
-                        "keepAwakeForever": false, "idleSecs": 0, "sleepAfterSecs": 180,
-                    }),
+                    _ => {
+                        let mut body = json!({
+                            "phase": "active", "busy": busy, "workingThreads": 0, "workingSubagents": 0,
+                            "cpuBusy": false, "agentsUnknown": false, "keepAwakeSecs": 0,
+                            "keepAwakeForever": false, "idleSecs": 0, "sleepAfterSecs": 180,
+                        });
+                        if let Some(v) = t3_ver {
+                            body["t3Version"] = json!(v);
+                        }
+                        body
+                    }
                 })
             }
         });
@@ -1528,7 +1557,15 @@ esac
     }
 
     /// Wakes a sleeping machine on T3 `on` and scripts `revision`, with T3 Code on `desktop`.
-    async fn wake(test: &str, on: &str, revision: &str, desktop: &str, busy: bool) -> Woken {
+    async fn wake_with(
+        test: &str,
+        on: &str,
+        revision: &str,
+        desktop: &str,
+        busy: bool,
+        expired: bool,
+        reported_t3_version: Option<&str>,
+    ) -> Woken {
         let dir = std::env::temp_dir().join(format!("t3boat-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("machine")).unwrap();
@@ -1537,7 +1574,12 @@ esac
             std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.join("state"), "stopped").unwrap();
-        let (url, requests) = serve_machine(busy).await;
+        std::fs::write(dir.join("sandbox"), "bx_a").unwrap();
+        if expired {
+            std::fs::write(dir.join("expired"), "1").unwrap();
+        }
+        let (url, requests) = serve_machine(busy, reported_t3_version).await;
+        std::fs::write(dir.join("url"), &url).unwrap();
         let shared = Shared {
             boat: Boat::at(dir.join("boat")),
             t3: T3Desktop::at(dir.join("t3")),
@@ -1581,6 +1623,10 @@ esac
         machine.ensure_awake("a test").await.unwrap();
         assert_eq!(machine.power(), Power::Running);
         Woken { machine, dir, requests }
+    }
+
+    async fn wake(test: &str, on: &str, revision: &str, desktop: &str, busy: bool) -> Woken {
+        wake_with(test, on, revision, desktop, busy, false, None).await
     }
 
     /// New scripts alone don't hold a wake up: the run loop applies them live. Nor does the
@@ -1628,5 +1674,39 @@ esac
         let calls = w.boat_calls().len();
         w.machine.stage_upgrade().await.unwrap();
         assert_eq!(w.boat_calls().len(), calls);
+
+        // Nothing to download when another computer moved the machine ahead of this desktop.
+        w.machine.update_record(|m| {
+            m.t3_version = "2.2".into();
+            m.t3_set_elsewhere = true;
+        });
+        std::fs::write(w.dir.join("t3"), "#!/bin/sh\necho 't3 v2.1'\n").unwrap();
+        let calls = w.boat_calls().len();
+        w.machine.stage_upgrade().await.unwrap();
+        assert_eq!(w.boat_calls().len(), calls);
+    }
+
+    /// A restored machine still re-provisions during its wake even when its recorded T3 version
+    /// matches the desktop's, so its watchdog gets the new sandbox id and fresh scripts.
+    #[tokio::test]
+    async fn wake_reprovisions_a_restored_machine_on_the_same_version() {
+        let w = wake_with("wake-restored", "2.0", "current", "2.0", false, true, Some("2.0")).await;
+        let record = w.machine.record();
+        assert_eq!(record.sandbox_id, "bx_restored");
+        assert_eq!(record.t3_version, "2.0");
+        assert_eq!(record.provision_revision, provision::revision(&w.machine.shared.extras()));
+        assert!(w.boat_calls().iter().any(|c| c == "scp"), "restored wake must re-provision: {:?}", w.boat_calls());
+    }
+
+    /// A wake learns the T3 version another computer installed before deciding on an upgrade,
+    /// so an older desktop never downgrades it.
+    #[tokio::test]
+    async fn wake_does_not_downgrade_a_newer_version_set_on_another_computer() {
+        let rev = provision::revision(&provision::Extras::default());
+        let w = wake_with("wake-ahead", "2.0", &rev, "2.1", false, false, Some("2.2")).await;
+        let record = w.machine.record();
+        assert_eq!(record.t3_version, "2.2");
+        assert!(record.t3_set_elsewhere);
+        assert_eq!(w.boat_calls(), ["info", "resume"]);
     }
 }

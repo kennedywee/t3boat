@@ -12,7 +12,7 @@ const params = new URLSearchParams(location.search);
 
 type Seed = Omit<
   MachineView,
-  "wakeError" | "countdown" | "agents" | "needsSignIn" | "login" | "t3Version" | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect"
+  "wakeError" | "countdown" | "agents" | "needsSignIn" | "login" | "t3Version" | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect" | "portsVersion"
 > &
   Partial<Pick<MachineView, "wakeError" | "countdown" | "agents" | "needsSignIn" | "projects" | "connect">>;
 /** T3's default Claude and Codex instances (those t3boat signs in), both signed in or neither. */
@@ -34,6 +34,7 @@ const machine = (m: Seed): MachineView => ({
   keepAwakeForever: false,
   waiting: false,
   connect: false,
+  portsVersion: 0,
   ...m,
 });
 
@@ -417,8 +418,10 @@ function create(): MockBackend {
       };
     },
 
-    async scan_ports() {
+    async scan_ports({ id }) {
       await wait(400);
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
     },
 
     async forward_ports({ id, ports, on }) {
@@ -431,7 +434,9 @@ function create(): MockBackend {
         else if (on) known.push({ port, name: null, listening: false, forwarded: true, live: true, error: null, link: null });
       }
       mockPorts[id] = known.filter((p) => p.listening || p.forwarded || p.link).sort((a, b) => a.port - b.port);
-      emit();
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
+      else emit();
     },
 
     async link_port({ id, port, on }) {
@@ -439,7 +444,9 @@ function create(): MockBackend {
       const row = (mockPorts[id] ?? []).find((p) => p.port === port);
       if (!row?.listening && on) throw `nothing listens on port ${port} of the machine yet`;
       if (row) row.link = on ? `https://box-node-caf79c034da33549-${port}.on.boat.dev?_token=mock` : null;
-      emit();
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
+      else emit();
       return row?.link ?? null;
     },
 

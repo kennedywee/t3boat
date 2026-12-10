@@ -96,7 +96,7 @@ pub struct SignIn {
     pub code: Option<String>,
 }
 
-/// The longest auto-stop Boat's free trial allows (2 hours); `watchdog.mjs` renews it.
+/// The longest auto-stop Boat's free trial allows (2 hours); the app renews it while running.
 const TRIAL_TTL_SECS: u64 = 7200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -855,3 +855,45 @@ pub fn run() {
             _ => {}
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_changes_make_ui_state_unequal() {
+        let state = |ports_version| UiState {
+            setup: Setup::Ready,
+            setup_busy: false,
+            sign_in_code: None,
+            account: None,
+            machines: vec![MachineView {
+                id: "m1".into(),
+                name: "dev".into(),
+                size: "small".into(),
+                state: MachineState::Idle,
+                detail: "Idle".into(),
+                wake_error: None,
+                countdown: None,
+                paired: true,
+                agents: Vec::new(),
+                needs_sign_in: false,
+                login: None,
+                t3_version: "1.0".into(),
+                projects: Vec::new(),
+                keep_awake_until: None,
+                keep_awake_forever: false,
+                waiting: false,
+                connect: false,
+                ports_version,
+            }],
+            costs: Costs::default(),
+            settings: Settings::default(),
+            sizes: SIZES,
+            mcp: McpStatus::default(),
+            github_uploads: GithubUploadsView { connected: false, login: None, everything: false, code: None },
+        };
+        assert!(state(0) == state(0));
+        assert!(state(0) != state(1));
+    }
+}

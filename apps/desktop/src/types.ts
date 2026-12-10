@@ -30,6 +30,7 @@ export interface MachineView {
   keepAwakeForever: boolean; // kept awake until someone stops it: no auto sleep
   waiting: boolean; // an agent there waits on the user: a resize waits for the next sleep
   connect: boolean; // T3 Connect is on: the user's other devices reach it with their T3 account
+  portsVersion: number; // bumped whenever the machine's ports change, so details refetches
 }
 
 /** An agent provider on a machine: T3's `instanceId` picks it, its display `name` (the user's to edit) shows it. */

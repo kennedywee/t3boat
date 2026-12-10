@@ -95,6 +95,8 @@ pub struct MachineView {
     pub waiting: bool,
     /// T3 Connect is on: other devices reach it with the user's T3 account.
     pub connect: bool,
+    /// Bumped whenever the machine's ports change, so deduplicated state pushes still refetch details.
+    pub ports_version: u64,
 }
 
 /// `detail` as `template` with `{left}` filled in: the time left until `ends_at` (unix ms).
@@ -783,6 +785,7 @@ impl App {
                 tracing::warn!("priming {}: {e:#}", machine.id());
             }
             self.spawn(machine.clone());
+            self.power_poll.notify_one();
             Ok::<_, anyhow::Error>(machine)
         }
         .await;
@@ -917,6 +920,7 @@ impl App {
                 keep_awake_forever: false,
                 waiting: false,
                 connect: false,
+                ports_version: 0,
             });
         }
         views
@@ -1164,6 +1168,7 @@ fn view(m: &MachineRuntime) -> MachineView {
         keep_awake_forever: running_watchdog.is_some_and(|w| w.keep_awake_forever),
         waiting: running_watchdog.is_some_and(|w| w.waiting_threads > 0),
         connect: r.connect,
+        ports_version: m.ports_version(),
     }
 }
 
