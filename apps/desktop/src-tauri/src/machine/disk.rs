@@ -94,7 +94,9 @@ impl MachineRuntime {
             .await
             .context("Boat deleted this machine's disk after 14 days asleep, and restoring its snapshot failed")?;
         // The snapshot can predate the last upgrade and the stored chats: the wake provisions it
-        // again, on the version its watchdog reports unless that one is newer.
+        // again, on the version its watchdog reports unless that one is newer. Its watchdog still
+        // names the old sandbox: clearing the revision too makes the run loop's live upgrade retry
+        // if the wake's fails.
         self.update_record(|m| {
             m.sandbox_id = sandbox;
             m.provision_revision.clear();

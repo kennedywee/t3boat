@@ -32,8 +32,8 @@ pub struct Extras {
 }
 
 /// Identifies the provisioning scripts and the fleet repo; a machine provisioned with others gets
-/// them on wake, so a changed fleet setting reaches every machine. The upload token is not part
-/// of it: a new one must not ask for an upgrade, which may restart T3.
+/// them on wake, or in place while it runs, so a changed fleet setting reaches every machine. The
+/// upload token is not part of it: a new one must not ask for an upgrade, which may restart T3.
 pub fn revision(extras: &Extras) -> String {
     let hash = fnv1a(
         PROVISION_SH
@@ -132,13 +132,13 @@ pub fn snapshot_name(name: &str, machine_id: &str) -> String {
 }
 
 /// Copies the scripts over as a file (the watchdog secret must not appear in any command line)
-/// and runs `provision.sh`.
+/// and runs `provision.sh`. No T3 version: T3 is left as it runs, neither installed nor restarted.
 pub async fn run(
     boat: &Boat,
     sandbox_id: &str,
     machine_id: &str,
     name: &str,
-    t3_version: &str,
+    t3_version: Option<&str>,
     watchdog_secret: &str,
     snapshot: &str,
     mint_upstream_token: bool,
@@ -149,11 +149,11 @@ pub async fn run(
         "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\" \"$0\"' EXIT\n\
          echo {p} | base64 -d > \"$d/provision.sh\"; echo {w} | base64 -d > \"$d/watchdog.mjs\"\n\
          echo {g} | base64 -d > \"$d/gh-uploads.sh\"\n\
-         T3BOAT_SECRET={s} T3BOAT_GH_UPLOAD_TOKEN={gh} T3BOAT_GH_EVERYTHING={everything} bash \"$d/provision.sh\" {v} {sleep} {snapshot} {mint} {name} {fleet} {machine} {revision}\n",
+         T3BOAT_SECRET={s} T3BOAT_GH_UPLOAD_TOKEN={gh} T3BOAT_GH_EVERYTHING={everything} bash \"$d/provision.sh\" {v} {sleep} {snapshot} {mint} {name} {fleet} {machine} {revision} {sandbox}\n",
         p = b64(PROVISION_SH),
         w = b64(WATCHDOG_MJS),
         g = b64(GH_UPLOADS_SH),
-        v = shell_word(t3_version)?,
+        v = shell_word(t3_version.unwrap_or("-"))?,
         s = shell_word(watchdog_secret)?,
         sleep = SLEEP_AFTER_SECS,
         snapshot = shell_word(snapshot)?,
@@ -162,6 +162,7 @@ pub async fn run(
         fleet = fleet_word(extras.fleet.as_deref())?,
         machine = shell_word(machine_id)?,
         revision = revision(extras),
+        sandbox = shell_word(sandbox_id)?,
         gh = shell_word(extras.gh_upload_token.as_deref().unwrap_or_default())?,
         everything = u8::from(extras.gh_everything),
     );
@@ -287,7 +288,7 @@ pub async fn create(
     created(&id);
     progress("Installing T3 Code");
     let secret = random_token();
-    let provisioned = run(boat, &id, &id, name, t3_version, &secret, &snapshot_name(name, &id), true, extras).await?;
+    let provisioned = run(boat, &id, &id, name, Some(t3_version), &secret, &snapshot_name(name, &id), true, extras).await?;
     progress("Opening the machine's address");
     let (upstream_url, watchdog_url) = host(boat, &id).await?;
     Ok(Machine {
