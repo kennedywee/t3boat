@@ -3,6 +3,7 @@
 //! (they could run the Boat CLI anyway); Host and Origin checks keep web pages out.
 
 use crate::app::App;
+use crate::machine::login::Cancelled;
 use crate::machine::signin::Agent;
 use anyhow::{anyhow, bail, Context, Result};
 use axum::extract::State;
@@ -181,9 +182,11 @@ fn tool_list() -> Value {
         tool(
             "list_machines",
             "Lists the user's t3boat machines with id, size, state (working | idle | asleep | waking | \
-             sleeping | creating | error | missing | unknown (still checking)) and a detail line, agents that still need a sign-in \
-             there (signedOut), its T3 projects (with progress while one is being added), plus Boat \
-             costs today and this month and machine starts used today against the daily limit.",
+             sleeping | creating | missing | unknown (still checking)) and a detail line, why its last wake failed (wakeError), its agents \
+             by instanceId and whether each is signed in there (agents), whether it needs a sign-in, as no agent there is \
+             (needsSignIn), a sign-in running there (login), its T3 version (t3Version), its T3 projects (with progress while one \
+             is being added), whether T3 Connect is on (connect), plus Boat costs today and this month and machine starts used \
+             today against the daily limit.",
             json!({}),
             &[],
         ),
@@ -228,7 +231,7 @@ fn tool_list() -> Value {
         ),
         tool(
             "sleep_machine",
-            "Puts a machine to sleep now instead of after 5 idle minutes. Refused while an agent works on it.",
+            "Puts a machine to sleep now instead of after 3 idle minutes. Refused while an agent works on it.",
             json!({ "machine": machine }),
             &["machine"],
         ),
@@ -246,8 +249,8 @@ fn tool_list() -> Value {
         tool(
             "resize_machine",
             "Changes a machine's size. An asleep machine applies it on its next wake; an idle one \
-             sleeps and wakes onto it now (about a minute, unavailable meanwhile); a working one (agent or build) applies it \
-             after it next sleeps.",
+             sleeps and wakes onto it now (unavailable meanwhile); a working one (agent or build), or one where \
+             an agent waits on the user, applies it after it next sleeps.",
             json!({ "machine": machine, "size": size("New size") }),
             &["machine", "size"],
         ),
@@ -258,7 +261,11 @@ fn tool_list() -> Value {
              The credential is created on the machine; this computer's logins are not touched.",
             json!({
                 "machine": machine,
-                "agent": { "type": "string", "enum": ["Claude", "Codex"] },
+                "agent": {
+                    "type": "string",
+                    "enum": ["claudeAgent", "codex"],
+                    "description": "The agent's instanceId, as list_machines' agents give it",
+                },
             }),
             &["machine", "agent"],
         ),
@@ -267,7 +274,7 @@ fn tool_list() -> Value {
             "Turns on T3 Connect on a machine, so the user's other devices (the T3 Code phone app, a \
              browser) reach it with their T3 account. Opens T3's sign-in page in the user's browser on \
              this computer; the user must approve it there, so tell them to. Restarts T3 on the \
-             machine, so it refuses while an agent works there. A sleeping machine still wakes only \
+             machine, so it refuses while an agent works there or waits on the user. A sleeping machine still wakes only \
              through t3boat on this computer.",
             json!({ "machine": machine }),
             &["machine"],
@@ -304,15 +311,15 @@ fn tool_list() -> Value {
         ),
         tool(
             "machine_details",
-            "One machine's cost today and this month, time awake today, which agents are signed in \
-             there, its T3 version and creation time, whether T3 Connect is on, and its ports: those \
-             forwarded to this computer, their links, and what listened there when last looked. Never wakes it.",
+            "One machine's cost today and this month, time awake today, creation time, and its ports: \
+             those forwarded to this computer, their links, and what listened there when last looked. \
+             Never wakes it.",
             json!({ "machine": machine }),
             &["machine"],
         ),
         tool(
             "set_auto_sleep",
-            "Auto sleep on (default: the machine sleeps 5 minutes after its agents finish) or off (it \
+            "Auto sleep on (default: the machine sleeps 3 minutes after its agents finish) or off (it \
              stays up, and bills, until turned back on). Turning it off wakes a sleeping machine.",
             json!({ "machine": machine, "on": { "type": "boolean" } }),
             &["machine", "on"],
@@ -352,14 +359,14 @@ impl Call {
             ),
             Self::SignInAgent { machine, agent } => format!(
                 "The {agent} sign-in for {machine} is open in the browser; the user must click Authorize. \
-                 list_machines stops listing {agent} under signedOut once done."
+                 list_machines shows {agent} signed in under agents once done."
             ),
             Self::AddProject { machine, project } => format!(
                 "Still cloning {project} onto {machine}; list_machines shows its progress under the machine's projects."
             ),
             Self::TurnOnConnect { machine } => format!(
                 "T3's sign-in page for {machine} is open in the browser; the user must approve it. \
-                 machine_details shows connect: true once other devices can reach it."
+                 list_machines shows connect: true once other devices can reach it."
             ),
             _ => "Still running in the background; list_machines shows the machine's state.".into(),
         }
@@ -372,8 +379,12 @@ impl Tools for App {
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Detached, so a client that gives up does not cancel the work halfway.
         tokio::spawn(async move {
-            if let Err(Err(e)) = tx.send(run(&self, call).await) {
-                self.shared.notify(NAME, format!("{e:#}"));
+            // A sign-in the user cancelled needs no telling.
+            if let Err(Err(e)) = tx.send(run(&self, call).await)
+                && !e.is::<Cancelled>()
+            {
+                tracing::warn!("tool call the client stopped waiting for: {e:#}");
+                self.shared.notify(NAME, crate::boat::plain(&e));
             }
         });
         match tokio::time::timeout(WAIT, rx).await {
@@ -402,7 +413,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         }
         Call::WakeMachine { machine } => {
             let m = app.machine(&machine)?;
-            m.ensure_awake().await?;
+            m.ensure_awake("an agent's wake_machine").await?;
             format!("{} is awake.", m.record().name)
         }
         Call::SleepMachine { machine } => {
@@ -422,13 +433,15 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
         Call::ResizeMachine { machine, size } => {
             let m = app.machine(&machine)?;
             m.resize(&size).await?;
-            format!("{} is set to {size}; it applies when it next wakes (right away if it was idle).", m.record().name)
+            format!("{} is set to {size}; it applies when it next wakes (right away if it was idle and no agent waited on the user).", m.record().name)
         }
         Call::SignInAgent { machine, agent } => {
-            let a = Agent::from_name(&agent).ok_or_else(|| anyhow!("agent must be Claude or Codex"))?;
+            let Some(agent) = Agent::from_instance(&agent) else {
+                bail!("agent must be claudeAgent or codex");
+            };
             let m = app.machine(&machine)?;
-            m.sign_in(a).await?;
-            format!("{agent} is signed in on {}.", m.record().name)
+            m.sign_in(agent).await?;
+            format!("{} is signed in on {}.", agent.name(), m.record().name)
         }
         Call::TurnOnConnect { machine } => {
             let m = app.machine(&machine)?;
@@ -439,7 +452,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             let on = on.unwrap_or(true);
             if on {
-                m.ensure_awake().await?;
+                m.ensure_awake("forwarding ports").await?;
             }
             let ports = match ports {
                 Some(ports) => ports,
@@ -472,7 +485,7 @@ async fn run(app: &Arc<App>, call: Call) -> Result<String> {
             let m = app.machine(&machine)?;
             m.keep_awake(if on { Some(0) } else { None }).await?;
             match on {
-                true => format!("{} sleeps 5 minutes after its agents finish again.", m.record().name),
+                true => format!("{} sleeps 3 minutes after its agents finish again.", m.record().name),
                 false => format!("{} stays up until auto sleep is turned back on.", m.record().name),
             }
         }

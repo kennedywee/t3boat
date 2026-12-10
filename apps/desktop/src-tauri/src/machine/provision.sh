@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Runs on a Boat sandbox, as `user`. Idempotent; also used to upgrade a machine.
-#   T3BOAT_SECRET=<watchdog-secret> [T3BOAT_GH_UPLOAD_TOKEN=<token>] provision.sh <t3-version> <sleep-after-secs> <snapshot-name> <mint-upstream-token:0|1> <name> <fleet-repo|-> <machine-id> <revision>
+# Runs on a Boat sandbox, as `user`. Idempotent; also used to upgrade a machine. A version of `-`
+# upgrades a running machine live: T3 is left as it runs, neither installed nor restarted.
+#   T3BOAT_SECRET=<watchdog-secret> [T3BOAT_GH_UPLOAD_TOKEN=<token>] provision.sh <t3-version|-> <sleep-after-secs> <snapshot-name> <mint-upstream-token:0|1> <name> <fleet-repo|-> <machine-id> <revision> <sandbox-id>
 # Expects watchdog.mjs and gh-uploads.sh next to it. Prints one JSON line: {"environmentId", "upstreamToken"?}.
 set -euo pipefail
 
-version="$1" sleep_after="$2" snapshot="$3" mint_upstream="$4" name="$5" fleet="${6:--}" machine_id="$7" revision="$8"
+version="$1" sleep_after="$2" snapshot="$3" mint_upstream="$4" name="$5" fleet="${6:--}" machine_id="$7" revision="$8" sandbox="$9"
 secret="$T3BOAT_SECRET"
 here="$(cd "$(dirname "$0")" && pwd)"
 t3="$HOME/.local/bin/t3"
@@ -15,9 +16,12 @@ chmod 700 "$boat_dir"
 
 # T3 server pinned to the desktop app's version, as a systemd service that survives resumes.
 # It is restarted only when something it runs on changed: a restart drops every T3 Code
-# connection, and most upgrades only touch the watchdog.
+# connection, and most upgrades only touch the watchdog. Live, what it reads below takes effect
+# at its next start.
+live=0
+[ "$version" != - ] || live=1
 restart_t3=0
-if [ "$("$t3" --version 2>/dev/null || true)" != "t3 v$version" ]; then
+if [ "$live" = 0 ] && [ "$("$t3" --version 2>/dev/null || true)" != "t3 v$version" ]; then
   if ! curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION="$version" sh >"$boat_dir/install.log" 2>&1; then
     echo "T3 install failed" >&2
     tail -n 40 "$boat_dir/install.log" >&2
@@ -25,6 +29,9 @@ if [ "$("$t3" --version 2>/dev/null || true)" != "t3 v$version" ]; then
   fi
   restart_t3=1
 fi
+# What was downloaded ahead is installed now, or passed over: its launcher would keep T3 from
+# pruning it.
+[ "$live" = 1 ] || rm -f "$boat_dir/staged/t3"
 settings="$HOME/.t3/userdata/settings.json"
 before="$(cat "$settings" 2>/dev/null || true)"
 node -e '
@@ -83,13 +90,56 @@ for rc in "$HOME/.profile" "$HOME/.bashrc"; do
 done
 
 # t3boat retries it by itself: a failure here must not fail the machine.
-bash "$here/gh-uploads.sh" || echo "GitHub uploads not set up yet" >&2
+# Live upgrades skip apt (which can take minutes and block the drain ack); the loop runs `upgrade`.
+if [ "$live" = 1 ]; then
+  bash "$here/gh-uploads.sh" apply || echo "GitHub uploads not set up yet" >&2
+else
+  bash "$here/gh-uploads.sh" || echo "GitHub uploads not set up yet" >&2
+fi
 unset T3BOAT_GH_UPLOAD_TOKEN
 
-"$t3" service install --allow-downgrade >/dev/null
-systemctl --user daemon-reload
-systemctl --user is-active --quiet t3code.service || restart_t3=1
-[ "$restart_t3" = 0 ] || systemctl --user restart t3code.service
+# Boat's Claude credential (Agents & Proxying) reaches login shells only: Boat keeps it in
+# /run/ascii-secrets/env.sh, which ~/.bashrc sources, and changes it whenever the account's does.
+# T3 runs as a service, so while Boat has one for Claude, the watchdog has T3 start Claude through
+# this launcher, which takes what a clean login shell has each time: the same as `claude` over SSH,
+# Boat's loader rules included (Claude's own login on the machine wins), and current without
+# restarting T3. Swapped in by a rename, so a Claude start never finds it half written and a
+# launcher running meanwhile keeps reading the old one.
+install -m 700 /dev/stdin "$boat_dir/claude.next" <<'SH'
+#!/usr/bin/env bash
+# T3's Claude: `claude` from PATH (this file isn't on it), with the Claude credential a clean login
+# shell gets from Boat. Only variables the login shell sets are added; a failed or slow one adds none.
+# A Claude instance in T3 with its own credential or login keeps it, even one set empty.
+[ -z "${ANTHROPIC_API_KEY+x}${ANTHROPIC_AUTH_TOKEN+x}${ANTHROPIC_BASE_URL+x}${CLAUDE_CODE_OAUTH_TOKEN+x}${CLAUDE_CONFIG_DIR+x}" ] ||
+  exec claude "$@"
+# Values come back NUL-separated, so any value is safe, in a file: a pipe could be held open by
+# something the profile starts in the background. Unlinked at once, so a killed launcher leaves none.
+# The profile's own output goes nowhere.
+values="$(mktemp "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/t3boat-claude.XXXXXX" 2>/dev/null)" || exec claude "$@"
+exec 3>"$values" 4<"$values"
+rm -f "$values"
+user="$(id -un)"
+if timeout -k 1 10 env -i HOME="$HOME" USER="$user" LOGNAME="$user" SHELL=/bin/bash PATH=/usr/local/bin:/usr/bin:/bin \
+  bash -lc 'for n in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do
+    [ -z "${!n-}" ] || printf "%s=%s\0" "$n" "${!n}" >&3
+  done' 4<&- </dev/null >/dev/null 2>&1; then
+  # The profile has fd 3 too: only these four are taken from it.
+  while IFS= read -r -d '' pair; do
+    case "${pair%%=*}" in
+      ANTHROPIC_API_KEY | ANTHROPIC_AUTH_TOKEN | ANTHROPIC_BASE_URL | CLAUDE_CODE_OAUTH_TOKEN) export "$pair" ;;
+    esac
+  done <&4
+fi
+exec 3>&- 4<&-
+exec claude "$@"
+SH
+mv -f "$boat_dir/claude.next" "$boat_dir/claude"
+if [ "$live" = 0 ]; then
+  "$t3" service install --allow-downgrade >/dev/null
+  systemctl --user daemon-reload
+  systemctl --user is-active --quiet t3code.service || restart_t3=1
+  [ "$restart_t3" = 0 ] || systemctl --user restart t3code.service
+fi
 
 ready=0
 for _ in $(seq 1 120); do
@@ -103,18 +153,23 @@ if [ "$ready" != 1 ]; then
 fi
 
 # Watchdog: its own read-only T3 token, kept across upgrades. Its config is also the machine's
-# record of itself: another computer's t3boat reads it to add the machine there (adopt.sh).
+# record of itself: another computer's t3boat reads it to add the machine there (adopt.sh). It
+# names its sandbox by id: no BOAT_ID in its env, so `boat stop self` can't resolve.
 config="$boat_dir/config.json"
 watchdog_token="$(node -e 'try{process.stdout.write(require(process.argv[1]).t3Token||"")}catch{}' "$config")"
 if [ -z "$watchdog_token" ]; then
   watchdog_token="$("$t3" auth session issue --token-only --ttl 3650d --label t3boat-watchdog --scope orchestration:read)"
 fi
 SECRET="$secret" TOKEN="$watchdog_token" SLEEP="$sleep_after" SNAPSHOT="$snapshot" \
-  MACHINE_ID="$machine_id" NAME="$name" VERSION="$version" REVISION="$revision" node -e '
-  const e = process.env;
-  require("fs").writeFileSync(process.argv[1], JSON.stringify({
+  MACHINE_ID="$machine_id" NAME="$name" VERSION="$version" REVISION="$revision" SANDBOX="$sandbox" node -e '
+  const e = process.env, f = process.argv[1];
+  // Live, T3 keeps the version it runs: the record keeps the one it had.
+  let prev = {};
+  try { prev = JSON.parse(require("fs").readFileSync(f, "utf8")); } catch {}
+  require("fs").writeFileSync(f, JSON.stringify({
     secret: e.SECRET, t3Token: e.TOKEN, sleepAfterSecs: Number(e.SLEEP), snapshot: e.SNAPSHOT,
-    machineId: e.MACHINE_ID, name: e.NAME, t3Version: e.VERSION, revision: e.REVISION
+    machineId: e.MACHINE_ID, name: e.NAME, t3Version: e.VERSION === "-" ? (prev.t3Version ?? null) : e.VERSION,
+    revision: e.REVISION, sandbox: e.SANDBOX
   }, null, 2), { mode: 0o600 });
 ' "$config"
 install -m 600 "$here/watchdog.mjs" "$boat_dir/watchdog.mjs"

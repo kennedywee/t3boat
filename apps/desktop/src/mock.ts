@@ -10,14 +10,31 @@ import type { BoatSandbox, CommandArgs, CommandName, LocalProject, MachineDetail
 
 const params = new URLSearchParams(location.search);
 
-type Seed = Omit<MachineView, "countdown" | "signedOut" | "projects" | "keepAwakeUntil" | "keepAwakeForever"> &
-  Partial<Pick<MachineView, "countdown" | "signedOut" | "projects">>;
+type Seed = Omit<
+  MachineView,
+  "wakeError" | "countdown" | "agents" | "needsSignIn" | "login" | "t3Version" | "projects" | "keepAwakeUntil" | "keepAwakeForever" | "waiting" | "connect" | "portsVersion"
+> &
+  Partial<Pick<MachineView, "wakeError" | "countdown" | "agents" | "needsSignIn" | "projects" | "connect">>;
+/** T3's default Claude and Codex instances (those t3boat signs in), both signed in or neither. */
+const agents = (signedIn: boolean): Pick<MachineView, "agents" | "needsSignIn"> => ({
+  agents: [
+    { instanceId: "claudeAgent", name: "Claude", signedIn, canSignIn: true },
+    { instanceId: "codex", name: "Codex", signedIn, canSignIn: true },
+  ],
+  needsSignIn: !signedIn,
+});
 const machine = (m: Seed): MachineView => ({
+  wakeError: null,
   countdown: null,
-  signedOut: [],
+  ...agents(true),
+  login: null,
+  t3Version: "0.0.21",
   projects: [],
   keepAwakeUntil: null,
   keepAwakeForever: false,
+  waiting: false,
+  connect: false,
+  portsVersion: 0,
   ...m,
 });
 
@@ -31,10 +48,10 @@ const LOCAL_PROJECTS: LocalProject[] = [
   { id: "p4", title: "dotfiles", path: "/Users/you/dotfiles", repoKey: "github.com/you/dotfiles", icon: null },
 ];
 
-/** An idle machine's detail: sleeps 5 minutes from now. */
-const idle = () => ({ detail: "Idle · sleeps in 5m", countdown: { template: "Idle · sleeps in {left}", endsAt: Date.now() + 5 * 60_000 } });
+/** An idle machine's detail: sleeps 3 minutes from now. */
+const idle = () => ({ detail: "Idle · sleeps in 3m", countdown: { template: "Idle · sleeps in {left}", endsAt: Date.now() + 3 * 60_000 } });
 
-const WAKING = { state: "waking", detail: "Waking up…", countdown: null } as const;
+const WAKING = { state: "waking", detail: "Waking up…", wakeError: null, countdown: null } as const;
 
 /** Kept awake until `endsAt` (unix ms). */
 const keptAwake = (endsAt: number) => ({
@@ -56,6 +73,7 @@ const seedMachines: MachineView[] = [
     detail: "Working · 2 threads · 3 subagents",
     paired: true,
     projects: [onMachine("t3code", "github.com/pingdotgg/t3code"), onMachine("website", "github.com/you/website")],
+    connect: true,
   }),
   machine({
     id: "sb_19c0",
@@ -64,14 +82,22 @@ const seedMachines: MachineView[] = [
     state: "idle",
     ...idle(),
     paired: true,
-    signedOut: ["Claude", "Codex"],
+    ...agents(false),
   }),
   machine({ id: "sb_02bb", name: "scratch", size: "small", state: "idle", detail: "Idle · not in T3 Code yet", paired: false }),
 ];
 
 const manyExtra: MachineView[] = [
   machine({ id: "sb_aa01", name: "docs-site", size: "small", state: "waking", detail: "Waking up…", paired: true }),
-  machine({ id: "sb_aa02", name: "infra", size: "default", state: "error", detail: "Couldn't reach machine", paired: true }),
+  machine({
+    id: "sb_aa02",
+    name: "infra",
+    size: "default",
+    state: "asleep",
+    detail: "Asleep",
+    wakeError: "Boat's limit on machine starts is reached for now. Try again later.",
+    paired: true,
+  }),
   machine({ id: "sb_aa03", name: "old-spike", size: "small", state: "missing", detail: "Deleted on Boat", paired: true }),
   machine({ id: "", name: "new-api", size: "default", state: "creating", detail: "Installing T3 server…", paired: false }),
 ];
@@ -85,9 +111,6 @@ const mockPorts: Record<string, PortView[]> = {
     { port: 54329, name: "flowfokus-db", listening: true, forwarded: false, live: false, error: null, link: null },
   ],
 };
-
-/** Machines with T3 Connect on. */
-const connectOn = new Set(["sb_7f2a"]);
 
 /** Per-machine extras get_machine_details adds on top of MachineView. */
 const seedDetails: Record<string, { awake: number; month: number; days: number }> = {
@@ -166,6 +189,23 @@ function create(): MockBackend {
     return m;
   };
 
+  /** Each machine's latest sign-in: a cancelled one's steps must not run on into the next. */
+  const logins = new Map<string, symbol>();
+  /** A browser sign-in as the backend runs it: waking, its page opening, the user approving, putting it to use. False once cancelled. */
+  const browserLogin = async (id: string, instanceId: string | null, name: string) => {
+    const running = find(id).login;
+    if (running) throw `the ${running.name} sign-in is still open there; finish or cancel it first`;
+    const mine = Symbol();
+    logins.set(id, mine);
+    for (const [step, ms] of [["waking", 1200], ["starting", 800], ["browser", 3000], ["finishing", 1000]] as const) {
+      patch(id, { login: { instanceId, name, step } });
+      await wait(ms);
+      if (!find(id).login || logins.get(id) !== mine) return false;
+    }
+    patch(id, { login: null });
+    return true;
+  };
+
   const setupOrder: Setup[] = ["installBoat", "signInBoat", "installT3", "ready"];
 
   // sandboxes made outside t3boat (?others=0 for none)
@@ -202,7 +242,7 @@ function create(): MockBackend {
               ...idle(),
               ...(params.get("ready") === "1"
                 ? { paired: true, projects: projects?.length ? [] : [onMachine("acme", "github.com/you/acme")] }
-                : { signedOut: ["Claude", "Codex"] }),
+                : agents(false)),
             }
           : m,
       );
@@ -310,15 +350,24 @@ function create(): MockBackend {
     },
 
     async turn_on_connect({ id }) {
-      await wait(4000);
-      find(id);
-      connectOn.add(id);
-      emit(); // the details view refetches on every state event
+      if (!(await browserLogin(id, null, "T3 Connect"))) return false;
+      patch(id, { connect: true });
+      return true;
     },
 
-    async sign_in_agent({ id, agent }) {
-      await wait(3000);
-      patch(id, { signedOut: find(id).signedOut.filter((a) => a !== agent) });
+    async sign_in_agent({ id, instanceId }) {
+      const agent = find(id).agents.find((a) => a.instanceId === instanceId && a.canSignIn);
+      if (!agent) throw "this agent has to be signed in from T3 Code's settings";
+      if (!(await browserLogin(id, instanceId, agent.name))) return false;
+      patch(id, {
+        agents: find(id).agents.map((a) => (a.instanceId === instanceId ? { ...a, signedIn: true } : a)),
+        needsSignIn: false,
+      });
+      return true;
+    },
+
+    async cancel_login({ id }) {
+      if (find(id).login) patch(id, { login: null });
     },
 
     async open_machine({ id }) {
@@ -328,7 +377,7 @@ function create(): MockBackend {
         patch(id, { paired: true, ...idle() });
       }
       // pretend the user finishes the agent sign-ins in T3 Code
-      if (m.signedOut.length) setTimeout(() => patch(id, { signedOut: [] }), 4000);
+      if (m.needsSignIn) setTimeout(() => patch(id, agents(true)), 4000);
     },
 
     async pair_machine({ id }) {
@@ -364,16 +413,15 @@ function create(): MockBackend {
         costToday,
         costMonth: extra.month + costToday,
         awakeSecsToday: awake,
-        agents: ["Claude", "Codex"].map((name) => ({ name, signedIn: !m.signedOut.includes(name) })),
-        t3Version: "0.0.21",
         createdAt: Math.floor(Date.now() / 1000) - extra.days * 86400,
-        connect: connectOn.has(id),
         ports: mockPorts[id] ?? [],
       };
     },
 
-    async scan_ports() {
+    async scan_ports({ id }) {
       await wait(400);
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
     },
 
     async forward_ports({ id, ports, on }) {
@@ -386,7 +434,9 @@ function create(): MockBackend {
         else if (on) known.push({ port, name: null, listening: false, forwarded: true, live: true, error: null, link: null });
       }
       mockPorts[id] = known.filter((p) => p.listening || p.forwarded || p.link).sort((a, b) => a.port - b.port);
-      emit();
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
+      else emit();
     },
 
     async link_port({ id, port, on }) {
@@ -394,7 +444,9 @@ function create(): MockBackend {
       const row = (mockPorts[id] ?? []).find((p) => p.port === port);
       if (!row?.listening && on) throw `nothing listens on port ${port} of the machine yet`;
       if (row) row.link = on ? `https://box-node-caf79c034da33549-${port}.on.boat.dev?_token=mock` : null;
-      emit();
+      const m = state.machines.find((x) => x.id === id);
+      if (m) patch(id, { portsVersion: m.portsVersion + 1 });
+      else emit();
       return row?.link ?? null;
     },
 
@@ -470,7 +522,7 @@ function create(): MockBackend {
       await wait(120);
       return (handlers[cmd] as (a: typeof args) => Promise<never>)(args);
     },
-    subscribe(cb) {
+    async subscribe(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },

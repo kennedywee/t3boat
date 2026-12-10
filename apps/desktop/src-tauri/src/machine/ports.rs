@@ -12,6 +12,7 @@ use crate::store::PortLink;
 use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +42,8 @@ pub struct Ports {
     forwards: Mutex<HashMap<u16, Forward>>,
     /// Why a wanted port is not forwarded.
     errors: Mutex<HashMap<u16, String>>,
+    /// Bumped on every change to `port_views()`, so deduplicated `UiState` pushes still refetch details.
+    version: AtomicU64,
     syncing: tokio::sync::Mutex<()>,
 }
 
@@ -79,6 +82,15 @@ pub struct PortView {
 }
 
 impl MachineRuntime {
+    pub fn ports_version(&self) -> u64 {
+        self.ports.version.load(Ordering::Relaxed)
+    }
+
+    fn bump_ports(&self) {
+        self.ports.version.fetch_add(1, Ordering::Relaxed);
+        self.shared.changed();
+    }
+
     pub fn port_views(&self) -> Vec<PortView> {
         let record = self.record();
         let (wanted, links) = (record.forwards, record.links);
@@ -115,7 +127,7 @@ impl MachineRuntime {
         if let Some(links) = links.filter(|l| *l != self.record().links) {
             self.update_record(|m| m.links = links);
         }
-        self.shared.changed();
+        self.bump_ports();
         Ok(())
     }
 
@@ -124,13 +136,14 @@ impl MachineRuntime {
     pub async fn set_forwards(self: &Arc<Self>, ports: &[u16], on: bool) -> Result<()> {
         if !on {
             self.update_record(|m| m.forwards.retain(|p| !ports.contains(p)));
+            self.bump_ports();
             self.sync_forwards().await;
             return Ok(());
         }
         if let Some(port) = ports.iter().find(|p| **p == 0) {
             bail!("{port} is not a port");
         }
-        self.ensure_awake().await?;
+        self.ensure_awake("forwarding ports").await?;
         // Added to the list as it is now: another change may have run during the wake.
         let mut fits = true;
         self.update_record(|m| {
@@ -148,6 +161,7 @@ impl MachineRuntime {
         if !fits {
             bail!("a machine forwards at most {MAX_FORWARDS} ports");
         }
+        self.bump_ports();
         self.sync_forwards().await;
         let failed: Vec<String> = {
             let errors = self.ports.errors.lock().unwrap();
@@ -157,6 +171,7 @@ impl MachineRuntime {
             return Ok(());
         }
         self.update_record(|m| m.forwards.retain(|p| !ports.contains(p) || self.forward_live(*p)));
+        self.bump_ports();
         self.sync_forwards().await;
         bail!("{}", failed.join("; "))
     }
@@ -165,11 +180,12 @@ impl MachineRuntime {
     /// machine: Boat changes a link only on a running one. Taking it away keeps its token, so
     /// a later link is the same address.
     pub async fn set_link(&self, port: u16, on: bool) -> Result<Option<String>> {
-        self.ensure_awake().await?;
+        self.ensure_awake("a Boat link").await?;
         let (boat, id) = (&self.shared.boat, self.sandbox_id());
         if !on {
             boat.exec_ok(&id, &format!("host hide {port}"), 30).await?;
             self.update_record(|m| m.links.retain(|l| l.port != port));
+            self.bump_ports();
             return Ok(None);
         }
         if provision::own_port(port) {
@@ -185,6 +201,7 @@ impl MachineRuntime {
             m.links.retain(|l| l.port != port);
             m.links.push(PortLink { port, url: url.clone() });
         });
+        self.bump_ports();
         Ok(Some(url))
     }
 
@@ -217,9 +234,10 @@ impl MachineRuntime {
             let before = forwards.len();
             forwards.retain(|port, f| up && wanted.contains(port) && !f.0.is_finished());
             let mut errors = self.ports.errors.lock().unwrap();
+            let errors_before = errors.len();
             errors.retain(|port, _| up && wanted.contains(port));
-            if forwards.len() != before {
-                self.shared.changed();
+            if forwards.len() != before || errors.len() != errors_before {
+                self.bump_ports();
             }
             wanted.iter().filter(|p| up && !forwards.contains_key(p)).copied().collect()
         };
@@ -229,19 +247,27 @@ impl MachineRuntime {
         let started = futures_util::future::join_all(missing.iter().map(|port| self.start_forward(*port))).await;
         let mut forwards = self.ports.forwards.lock().unwrap();
         let mut errors = self.ports.errors.lock().unwrap();
+        let mut changed = false;
         for (port, result) in missing.into_iter().zip(started) {
             match result {
                 Ok(forward) => {
                     errors.remove(&port);
                     forwards.insert(port, forward);
+                    changed = true;
                 }
                 Err(e) => {
                     tracing::warn!("forwarding port {port} of {}: {e:#}", self.id());
-                    errors.insert(port, format!("{e:#}"));
+                    let text = format!("{e:#}");
+                    if errors.get(&port) != Some(&text) {
+                        errors.insert(port, text);
+                        changed = true;
+                    }
                 }
             }
         }
-        self.shared.changed();
+        if changed {
+            self.bump_ports();
+        }
     }
 
     async fn start_forward(self: &Arc<Self>, port: u16) -> Result<Forward> {
@@ -255,15 +281,25 @@ impl MachineRuntime {
             let mut relays = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = ssh.ended() => return,
+                    _ = ssh.ended() => {
+                        if let Some(m) = machine.upgrade() {
+                            m.bump_ports();
+                        }
+                        return;
+                    }
                     Some(_) = relays.join_next() => {}
                     accepted = listener.accept() => {
-                        let (Ok((mut client, _)), Some(machine)) = (accepted, machine.upgrade()) else { return };
-                        machine.used();
-                        let machine = Arc::downgrade(&machine);
+                        let (Ok((mut client, _)), Some(m)) = (accepted, machine.upgrade()) else {
+                            if let Some(m) = machine.upgrade() {
+                                m.bump_ports();
+                            }
+                            return;
+                        };
+                        m.stay_awake();
+                        let machine = Arc::downgrade(&m);
                         relays.spawn(async move {
                             if let Ok(mut remote) = TcpStream::connect(("127.0.0.1", tunnel)).await {
-                                let used = || machine.upgrade().iter().for_each(MachineRuntime::used);
+                                let used = || machine.upgrade().iter().for_each(MachineRuntime::stay_awake);
                                 let _ = relay(&mut client, &mut remote, used).await;
                             }
                         });

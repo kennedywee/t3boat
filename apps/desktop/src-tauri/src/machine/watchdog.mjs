@@ -2,19 +2,23 @@
 // agent works and nobody used it for `sleepAfterSecs`. It lives here, not on the laptop, so
 // machines finish their work and then sleep even when the laptop is closed.
 //
-// Going to sleep, it first saves the disk as a Boat snapshot: Boat deletes a stopped sandbox's
-// disk after 14 days, the saved snapshot stays, and t3boat restores the machine from it.
-//
-// Then it "drains": it publishes a manifest of the final orchestration state so the laptop
+// To sleep it "drains": it publishes a manifest of the final orchestration state so the laptop
 // proxy can keep answering T3 Code truthfully while the machine sleeps. The proxy captures it
-// and acks; without an ack (laptop gone) the watchdog stops after a grace period. Several
-// computers can run t3boat for one machine: the stop waits a moment for each to capture.
+// and acks, and the watchdog stops on its next tick, after its usual checks. Several computers
+// can run t3boat for one machine: an ack waits a moment for each other computer to capture.
+//
+// The disk is saved as a Boat snapshot at every sleep: Boat deletes a stopped sandbox's disk
+// after 14 days, the saved snapshot stays, and t3boat restores the machine from it. An ack hands
+// the save to the laptop app, which makes it from the stopped sandbox and bills nothing. Without
+// one by the end of a grace period (laptop gone, its capture failed) the watchdog saves it
+// first, awake, then stops on a later tick. Only one save of its own runs at a time, and none
+// stops the machine while it runs: one called off by use runs on, and could finish after the app's.
 
 import { createServer } from "node:http";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { availableParallelism, homedir } from "node:os";
+import { availableParallelism, homedir, userInfo } from "node:os";
 import { join } from "node:path";
 
 const HOME = homedir();
@@ -24,27 +28,40 @@ const KEEP_AWAKE_PATH = join(HOME, ".t3boat", "keep-awake-until");
 const MAX_KEEP_AWAKE_MINUTES = 24 * 60;
 const DB_PATH = join(HOME, ".t3", "userdata", "statev2.sqlite");
 const T3_ORIGIN = "http://127.0.0.1:3773";
+const SETTINGS_PATH = join(HOME, ".t3", "userdata", "settings.json");
+// provision.sh's: Claude with Boat's Claude credential.
+const CLAUDE_LAUNCHER = join(HOME, ".t3boat", "claude");
+// Boat changes the credential whenever the account's changes, and on every resume.
+const CLAUDE_ROUTE_EVERY_MS = 60_000;
 const PORT = 3774;
 const TICK_MS = 5_000;
-const DRAIN_GRACE_MS = 20_000;
+// The app's ack can take a poll, a capture of up to 12 s and the post. A miss costs a ~2 min save
+// while awake.
+const DRAIN_GRACE_MS = 45_000;
 // A tick that arrives this late means the VM was frozen: a warm resume after a stop.
 const RESUMED_GAP_MS = 30_000;
 // Still running this long after asking Boat to stop: the stop failed or a fast resume undid it.
 const STOP_SETTLE_MS = 90_000;
-// A save takes about 30 s. One that hangs must not keep the machine up.
-const SNAPSHOT_TIMEOUT_MS = 120_000;
+// A save makes a fresh capture of the disk: about 2 min on a new small machine, more with a
+// fuller disk. One that hangs must not keep the machine up.
+const SNAPSHOT_TIMEOUT_MS = 10 * 60_000;
 
 const config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
 const log = (...args) => console.log(new Date().toISOString(), ...args);
 
-/** @type {"active" | "saving" | "draining" | "stopping"} */
+/**
+ * draining: the manifest is published, waiting for the app's ack or the grace period, or after a
+ * failed stop for the app's stop or its own retry. saving: this watchdog saves the snapshot after
+ * an unacked drain, manifest still published.
+ * @type {"active" | "draining" | "saving" | "stopping"}
+ */
 let phase = "active";
 /** Last time anything held the machine up, CPU load included: the idle countdown starts here. */
 let lastActivityAt = Date.now();
 /** Last time an agent, the user or a keep-awake held it up: CPU load holds it only so long after. */
 let lastUsedAt = Date.now();
-/** Agent runs in flight: top-level threads and subagents. */
-let working = { threads: 0, subagents: 0 };
+/** Agent runs in flight (top-level threads and subagents), and runs waiting on a person. */
+let working = { threads: 0, subagents: 0, waiting: 0 };
 // T3 not answering: an agent might be mid-turn, so count it as working, but only this long, so a
 // broken server cannot keep the machine billing.
 const UNKNOWN_BUSY_MS = 30 * 60_000;
@@ -66,7 +83,7 @@ async function refreshWorking() {
     unknownSince = 0;
     t3Answered = true;
   } catch (e) {
-    working = { threads: 0, subagents: 0 };
+    working = { threads: 0, subagents: 0, waiting: 0 };
     if (t3Answered) unknownSince ||= Date.now();
     log(e.message);
   }
@@ -111,10 +128,22 @@ const clients = new Map();
 let acks = new Set();
 const othersCapturing = () =>
   [...clients].some(([id, seenAt]) => Date.now() - seenAt < CLIENT_SEEN_MS && !acks.has(id));
-/** Counts the saves begun: one called off and begun again must not finish for the later one. */
-let saves = 0;
+/**
+ * This sleep's snapshot is seen to: the laptop app acked the drain (it saves the snapshot once
+ * the machine has stopped), or this watchdog saved it. The next tick that finds the machine idle
+ * stops it. Only hold() clears it.
+ */
+let snapshotCovered = false;
+/** A `boat snapshot` this watchdog started still runs, whether or not its sleep was called off. */
+let saveRunning = false;
 let lastTickAt = Date.now();
 let stopRequestedAt = 0;
+/** This watchdog's own last stop: within sleepAfterSecs of it the app gets the first try. */
+let selfStopAt = 0;
+/** Its last stop failed, and nobody used it since: it drains on, manifest kept, and retries. */
+let stopFailed = false;
+/** The latest tick found it idle right after a failed stop: the laptop app stops it. */
+let sleepBroken = false;
 /** "Keep awake": no sleeping before this (ms since epoch), working or not; Infinity = until stopped. */
 // A stop ends any hold: after a cold resume (new boot) the stored one is void. A warm resume
 // keeps the boot, so the resume check in tick() ends it there.
@@ -214,25 +243,138 @@ function readT3State() {
 }
 
 const LIVE_STATUSES = new Set(["queued", "preparing", "starting", "running", "waiting"]);
+/** Request kinds T3 settles itself: nobody is waited on. */
+const SELF_SETTLED = ["auth_refresh", "dynamic_tool_call"];
 
-/** Any agent run in flight, including one waiting on an approval: stopping would kill it. */
+/**
+ * The run stopped at a prompt only a person answers: an approval, or a question it can't go on
+ * past. T3 marks the other questions `blocking: false`: the run works past them, or (left after a
+ * restart) T3 takes the answer as a message. It does not hold the machine: nobody should pay while
+ * it waits. A question survives the sleep; an approval survives a warm resume, after a cold one T3
+ * expires it and the user sends a message to go on.
+ */
+function waitsOnPerson(thread) {
+  const request = thread.pendingRuntimeRequest;
+  if (request == null || request.blocking === false) return false;
+  if (SELF_SETTLED.includes(request.kind)) return false;
+  // A secret or a link card. The shell can't tell them apart, and a link card's agent works on.
+  if (request.userOnly) return false;
+  // A delegated child's question goes to the agent that delegated it, here or on another machine.
+  const delegated = thread.lineage?.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+  return !(delegated && request.kind === "user_input");
+}
+
+/**
+ * The threads among `waiting` whose run works on beside the prompt: anything T3 counts as
+ * background work, less the tools a pending prompt holds up. That is a command, a tool or a
+ * subagent still running in any run but a rolled-back one, less a persistent tool (it never
+ * ends), and the tasks in the provider thread's roster (Claude's background commands). T3 lists
+ * none of it while a run is active, so this reads its database. A prompt holds up the tool its
+ * approval hangs under (Claude, Codex) or, in ACP, the one in its provider turn it shares a
+ * native id with. OpenCode and Pi tie theirs to no tool, so it works on. A subagent always
+ * counts: the prompt may be its own, while its parent works on. T3 shows a thread's prompt from
+ * any run, and Pi asks outside one: a prompt not in the active run stops nothing, so that run
+ * works on. Unreadable: all of them work, so none is cut off.
+ */
+function workingBesidePrompt(waiting, ownWork) {
+  if (waiting.size === 0) return new Set();
+  try {
+    const db = new DatabaseSync(DB_PATH, { readOnly: true });
+    try {
+      const rows = db
+        .prepare(
+          `WITH waiting(thread_id, provider_thread_id, run_id, request_id) AS (
+             SELECT json_extract(value, '$.id'), json_extract(value, '$.activeProviderThreadId'),
+               json_extract(value, '$.activeRunId'), json_extract(value, '$.requestId')
+             FROM json_each(?)
+           )
+           SELECT waiting.thread_id AS threadId, item.type AS kind,
+             json_extract(item.payload_json, '$.childThreadId') AS childThreadId
+           FROM waiting
+           JOIN orchestration_v2_projection_turn_items AS item ON item.thread_id = waiting.thread_id
+           LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+           WHERE item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+             AND item.status IN ('pending', 'running', 'waiting')
+             AND run.status IS NOT 'rolled_back'
+             AND json_extract(item.payload_json, '$.input.persistent') IS NOT 1
+             AND (item.type = 'subagent' OR NOT EXISTS (
+               SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+               JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+               WHERE request.thread_id = waiting.thread_id AND request.status = 'pending'
+                 AND request.kind NOT IN (${SELF_SETTLED.map((k) => `'${k}'`).join(", ")})
+                 AND (gate.parent_node_id = item.node_id
+                   OR request.provider_turn_id = item.provider_turn_id
+                     AND json_extract(request.payload_json, '$.nativeRequestRef.nativeId')
+                       = json_extract(item.payload_json, '$.nativeItemRef.nativeId'))
+             ))
+           UNION ALL
+           SELECT waiting.thread_id, json_extract(task.value, '$.kind'),
+             json_extract(task.value, '$.childThreadId')
+           FROM waiting
+           JOIN orchestration_v2_projection_provider_threads AS roster
+             ON roster.thread_id = waiting.thread_id
+             AND roster.provider_thread_id = COALESCE(waiting.provider_thread_id, roster.provider_thread_id)
+           JOIN json_each(roster.payload_json, '$.pendingBackgroundTasks') AS task
+           UNION ALL
+           SELECT waiting.thread_id, 'run', NULL
+           FROM waiting
+           LEFT JOIN orchestration_v2_projection_runtime_requests AS request
+             ON request.runtime_request_id = waiting.request_id
+           LEFT JOIN orchestration_v2_projection_nodes AS gate ON gate.node_id = request.node_id
+           WHERE gate.run_id IS NOT waiting.run_id`,
+        )
+        .all(
+          JSON.stringify(
+            Array.from(waiting, (t) => ({
+              id: t.id,
+              activeProviderThreadId: t.activeProviderThreadId,
+              activeRunId: t.activeRunId,
+              requestId: t.pendingRuntimeRequest.id,
+            })),
+          ),
+        );
+      return new Set(rows.filter(ownWork).map((r) => r.threadId));
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    log("background work unavailable", e.message);
+    return new Set(Array.from(waiting, (t) => t.id));
+  }
+}
+
+/**
+ * Agent runs in flight and background work, but not runs waiting on a person with nothing else
+ * running: those count apart.
+ */
 async function checkWorking() {
   const res = await fetch(`${T3_ORIGIN}/api/orchestration/shell`, {
     headers: { authorization: `Bearer ${config.t3Token}`, "x-t3-orchestration-protocol": "2" },
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`shell snapshot: HTTP ${res.status}`);
-  const shell = await res.json();
-  const live = (shell.threads ?? []).filter(
+  const threads = (await res.json()).threads ?? [];
+  // A subagent T3 runs as its own thread on this machine counts by its own state: waiting for it
+  // holds nothing more, so a child waiting on a person doesn't keep its parent's machine up. A
+  // provider's own background agent shows no runs of its own, and one elsewhere isn't seen here:
+  // both hold it through the parent.
+  const here = new Set(threads.filter((t) => t.creationSource !== "provider").map((t) => t.id));
+  const ownWork = (task) => !(task.kind === "subagent" && here.has(task.childThreadId));
+  // T3 lists a watched pull request as a task, awaited only while its checks run: after that a
+  // person moves it next, so it holds nothing. T3 adds these to the shell's list alone, never to
+  // the provider roster read beside a prompt.
+  const holds = (task) => ownWork(task) && !(task.taskId.startsWith("pull-request-watch:") && task.awaited !== true);
+  // A pending request alone is no run: one left after a restart has none.
+  const running = (t) => t.activeRunId != null || t.activityRunStatus != null || LIVE_STATUSES.has(t.status);
+  const waiting = new Set(threads.filter((t) => running(t) && waitsOnPerson(t)));
+  const besidePrompt = workingBesidePrompt(waiting, ownWork);
+  const live = threads.filter(
     (t) =>
-      t.activeRunId != null ||
-      t.activityRunStatus != null ||
-      LIVE_STATUSES.has(t.status) ||
-      t.pendingRuntimeRequest != null ||
-      (t.pendingBackgroundTasks?.length ?? 0) > 0,
+      (t.pendingBackgroundTasks ?? []).some(holds) ||
+      (running(t) && (!waiting.has(t) || besidePrompt.has(t.id))),
   );
   const subagents = live.filter((t) => t.lineage?.relationshipToParent === "subagent").length;
-  return { threads: live.length - subagents, subagents };
+  return { threads: live.length - subagents, subagents, waiting: waiting.size };
 }
 
 /** The orchestration high-water marks T3 itself compares resume cursors against. */
@@ -260,16 +402,25 @@ function readManifest() {
   }
 }
 
-/** Saves the snapshot, then drains, unless the machine is used meanwhile. */
+/**
+ * Saves the snapshot awake after an unacked drain, then drains on with it seen to: the next tick
+ * that finds the machine idle stops it. Any use meanwhile calls the sleep off; the save runs on
+ * and covers nothing. The drain's manifest stays: events since it call the stop off too.
+ */
 async function save() {
   phase = "saving";
-  const mine = ++saves;
+  saveRunning = true;
   log("saving snapshot", config.snapshot);
   // A machine that cannot save still sleeps: it must not bill on, and Boat keeps its disk 14 days.
-  await boat(["snapshot", "self", config.snapshot], SNAPSHOT_TIMEOUT_MS).catch((e) => log("snapshot failed", e.message));
-  if (phase === "saving" && mine === saves) drain();
+  await boat(["snapshot", config.sandbox, config.snapshot], SNAPSHOT_TIMEOUT_MS).catch((e) => log("snapshot failed", e.message));
+  saveRunning = false;
+  // Called off: it covers nothing. Still saving, it is this sleep's own: none starts beside one.
+  if (phase !== "saving") return;
+  snapshotCovered = true;
+  phase = "draining";
 }
 
+/** Publishes the manifest. Only right after a fresh check found no agent working. */
 function drain() {
   try {
     manifest = readManifest();
@@ -286,6 +437,7 @@ function drain() {
 /** Someone uses the machine: it stays up, and CPU load may hold it up again. */
 function touch(reason) {
   lastUsedAt = Date.now();
+  stopFailed = false;
   hold(reason);
 }
 
@@ -296,6 +448,8 @@ function hold(reason) {
   if (phase !== "active") log(`back to active: ${reason}`);
   phase = "active";
   manifest = null;
+  snapshotCovered = false;
+  sleepBroken = false;
 }
 
 /** Runs the Boat CLI, in a login shell for its PATH. */
@@ -307,30 +461,103 @@ function boat(args, timeout) {
   });
 }
 
-function stopSelf() {
+/** Use is turned away from here on; still running STOP_SETTLE_MS later, the stop failed. */
+function markStopping(how) {
   phase = "stopping";
   stopRequestedAt = Date.now();
-  log("stopping sandbox");
-  boat(["stop", "self"]).catch((e) => {
+  sleepBroken = false;
+  log(how);
+}
+
+function stopSelf() {
+  markStopping("stopping sandbox");
+  selfStopAt = stopRequestedAt;
+  const started = stopRequestedAt;
+  boat(["stop", config.sandbox], STOP_SETTLE_MS).catch((e) => {
     log("boat stop failed", e.message);
-    touch("stop failed");
+    // An error from an older attempt (one a warm resume woke) says nothing about this machine.
+    if (phase === "stopping" && stopRequestedAt === started) stopFailedNow();
   });
+}
+
+/**
+ * Not use, so no hold(): it drains on with its manifest, which keeps the laptop app's capture
+ * confirmed, and the next tick that finds it idle reports its sleep broken (see finishDrain).
+ */
+function stopFailedNow() {
+  stopFailed = true;
+  phase = "draining";
+}
+
+let claudeRoutedAt = 0;
+let claudeRouting = false;
+/**
+ * T3 starts Claude through the launcher only while a clean login shell gets a Claude credential
+ * from Boat (Boat's loader leaves none when Claude has its own login on the machine): T3 offers
+ * its Update button only for Claude's own binary. Set as the default Claude instance's binary
+ * path in T3's settings, which T3 reloads as they change; a path set otherwise stays.
+ */
+function routeClaude() {
+  if (claudeRouting) return;
+  claudeRouting = true;
+  claudeRoutedAt = Date.now();
+  const user = userInfo().username;
+  const probe =
+    'for n in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; do [ -z "${!n-}" ] || exit 0; done; exit 3';
+  const env = [`HOME=${HOME}`, `USER=${user}`, `LOGNAME=${user}`, "SHELL=/bin/bash", "PATH=/usr/local/bin:/usr/bin:/bin"];
+  execFile("env", ["-i", ...env, "bash", "-lc", probe], { timeout: 10_000 }, (err) => {
+    claudeRouting = false;
+    // A login shell that failed or hung tells nothing: left as it is.
+    if (err && err.code !== 3) return log("Claude credential check failed", err.message);
+    try {
+      setClaudeBinary(!err);
+    } catch (e) {
+      log("Claude binary path not set", e.message);
+    }
+  });
+}
+
+function setClaudeBinary(launcher) {
+  let settings = {};
+  let mode = 0o600;
+  try {
+    settings = JSON.parse(readFileSync(SETTINGS_PATH, "utf8"));
+    mode = statSync(SETTINGS_PATH).mode & 0o777;
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  const instances = settings.providerInstances ?? {};
+  const claude = instances.claudeAgent ?? { driver: "claudeAgent" };
+  const { binaryPath, ...config } = claude.config ?? {};
+  if (launcher ? binaryPath : binaryPath !== CLAUDE_LAUNCHER) return;
+  instances.claudeAgent = { ...claude, config: launcher ? { ...config, binaryPath: CLAUDE_LAUNCHER } : config };
+  settings.providerInstances = instances;
+  // Renamed into place: T3 never reads it half written.
+  writeFileSync(`${SETTINGS_PATH}.t3boat`, JSON.stringify(settings, null, 2), { mode });
+  renameSync(`${SETTINGS_PATH}.t3boat`, SETTINGS_PATH);
+  log(launcher ? "Claude starts with Boat's credential" : "Claude starts on its own");
 }
 
 async function tick() {
   const now = Date.now();
-  if (now - lastTickAt > RESUMED_GAP_MS) {
+  // A drain begun during this tick's checks (by "Sleep now") waits for the next tick's.
+  const drainBefore = drainStartedAt;
+  const resumed = now - lastTickAt > RESUMED_GAP_MS;
+  if (resumed) {
     setKeepAwake(0);
     touch("resumed");
   }
   lastTickAt = now;
+  if (resumed || now - claudeRoutedAt >= CLAUDE_ROUTE_EVERY_MS) routeClaude();
   if (phase === "stopping") {
-    if (now - stopRequestedAt > STOP_SETTLE_MS) touch("still running after stop");
+    if (now - stopRequestedAt > STOP_SETTLE_MS) stopFailedNow();
     return;
   }
 
   sampleCpu();
   await refreshWorking();
+  // The app was granted a stop during the check: it wins, and the event cursor stays for a retry.
+  if (phase === "stopping") return;
   let personActed = false;
   try {
     personActed = readT3State();
@@ -346,19 +573,37 @@ async function tick() {
   if (unknownBusy()) return;
 
   const idleMs = now - lastActivityAt;
-  // Not awaited: ticks go on during the save, so an agent starting to work calls it off.
-  if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) save();
-  else if (phase === "draining" && now - drainStartedAt >= DRAIN_GRACE_MS) finishDrain();
+  if (phase === "active" && idleMs >= config.sleepAfterSecs * 1000) drain();
+  // Only here, past every check above, or on /overdue-stop's own fresh check, does a drain end in
+  // a stop. Not while a save of its own runs: one called off could finish after the app's.
+  else if (
+    phase === "draining" &&
+    drainStartedAt === drainBefore &&
+    !saveRunning &&
+    (snapshotCovered || now - drainStartedAt >= DRAIN_GRACE_MS)
+  )
+    finishDrain();
 }
 
-/** Stops, unless anything happened since the manifest: then someone uses the machine after all. */
-function finishDrain() {
+/** Anything happened since the manifest: someone uses the machine after all. */
+function newEvents() {
   let current = null;
   try {
     current = readManifest();
   } catch {}
-  if (manifest && current && current.sequence !== manifest.sequence) return touch("new events");
-  stopSelf();
+  return manifest !== null && current !== null && current.sequence !== manifest.sequence;
+}
+
+/** Stops once the snapshot is seen to, else saves it first. */
+function finishDrain() {
+  if (newEvents()) return touch("new events");
+  // Right after a failed stop the laptop app stops it. Later, or with no app to, it retries:
+  // counted from its own stop, so the app's retries can't put that off.
+  sleepBroken = stopFailed && Date.now() - selfStopAt < config.sleepAfterSecs * 1000;
+  if (sleepBroken) return;
+  if (snapshotCovered) stopSelf();
+  // Not awaited: ticks go on during a save, so an agent starting to work calls it off.
+  else save();
 }
 
 function status() {
@@ -369,9 +614,15 @@ function status() {
     agentsUnknown: unknownBusy(),
     workingThreads: working.threads,
     workingSubagents: working.subagents,
+    // Not busy, but a T3 restart would expire what they wait on.
+    waitingThreads: working.waiting,
     keepAwakeForever: keepAwakeUntil === Infinity,
     keepAwakeSecs: Number.isFinite(keepAwakeUntil) ? Math.max(0, Math.ceil((keepAwakeUntil - Date.now()) / 1000)) : 0,
     idleSecs: Math.floor((Date.now() - lastActivityAt) / 1000),
+    // Its own stop failed and it is still idle: the laptop app stops it.
+    sleepBroken,
+    // A snapshot save still runs, maybe called off: restarting this watchdog would kill it.
+    saving: saveRunning,
     sleepAfterSecs: config.sleepAfterSecs,
     // Another computer's t3boat may have changed it.
     t3Version: config.t3Version ?? null,
@@ -417,6 +668,7 @@ const server = createServer(async (req, res) => {
       if (resumed) {
         setKeepAwake(0);
         touch("resumed");
+        routeClaude();
         return reply(200, status());
       }
       // Too late to call off a stop: the proxy waits for it and resumes the machine.
@@ -425,7 +677,8 @@ const server = createServer(async (req, res) => {
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/drain") {
-      // "Sleep now" from the tray. Never mid-turn; it does end a keep-awake.
+      // "Sleep now" from the tray. Never mid-turn; it does end a keep-awake. Drains on this fresh
+      // check; the tick decides the stop as usual.
       await refreshWorking();
       // A busy CPU alone doesn't refuse: "Sleep now" is the user's explicit call.
       if (agentsBusy()) {
@@ -433,7 +686,7 @@ const server = createServer(async (req, res) => {
         return reply(409, { error, ...status() });
       }
       setKeepAwake(0);
-      if (phase === "active") save();
+      if (phase === "active") drain();
       sleepRequested = true;
       return reply(200, status());
     }
@@ -450,19 +703,42 @@ const server = createServer(async (req, res) => {
       return reply(200, status());
     }
     if (req.method === "POST" && req.url === "/sleep-ack") {
-      // The proxy captured this state: no need to wait out the grace period.
+      // The proxy captured this state and saves the snapshot once stopped: no need to wait out
+      // the grace period. The next tick decides the stop, after its usual checks.
       const { sequence } = JSON.parse((await readBody(req)) || "{}");
       const acked = () => phase === "draining" && manifest && sequence === manifest.sequence;
       if (!acked()) return reply(200, status());
       if (client) acks.add(client);
       const waitUntil = Date.now() + OTHERS_WAIT_MS;
       while (acked() && othersCapturing() && Date.now() < waitUntil) await new Promise((r) => setTimeout(r, 250));
-      if (!acked()) return reply(200, status());
-      // A run started since the last tick (an automation, not via the proxy) shows only here.
+      // The next tick that finds the machine idle decides the stop, after its usual checks.
+      if (acked()) snapshotCovered = true;
+      return reply(200, status());
+    }
+    if (req.method === "POST" && req.url === "/overdue-stop") {
+      // The app stops a machine whose own stop failed, but only on this fresh check: use since the
+      // tick that found it idle wins. 200 says go; the app's stop then settles like this
+      // watchdog's own.
+      const { failed } = JSON.parse((await readBody(req)) || "{}");
+      // The app's stop failed: drains on as after its own; the watchdog retries once its window ends.
+      if (failed) {
+        // Only the app's own stop: a report that comes late must not call off this watchdog's retry.
+        if (phase === "stopping" && stopRequestedAt !== selfStopAt) stopFailedNow();
+        return reply(200, status());
+      }
+      const notNow = () => reply(409, { error: "not now", ...status() });
+      if (!sleepBroken) return notNow();
       await refreshWorking();
-      if (agentsWorking()) touch("agent working");
-      // Can't tell: the next tick decides. A hold during the check calls the stop off.
-      else if (!unknownBusy() && acked()) finishDrain();
+      // A tick may have stopped or held it meanwhile.
+      if (!sleepBroken) return notNow();
+      // Refreshes nextDueAt, and moves the event cursor: a person's event is handled here.
+      let personActed = false;
+      try {
+        personActed = readT3State();
+      } catch {}
+      if (personActed) touch("used in T3");
+      if (!sleepBroken || isBusy() || dueSoon() || newEvents()) return notNow();
+      markStopping("stopping sandbox from the app");
       return reply(200, status());
     }
     reply(404, { error: "not found" });
@@ -478,26 +754,3 @@ async function loop() {
   setTimeout(loop, TICK_MS);
 }
 loop();
-
-// Boat's free trial runs every sandbox with an auto-stop of at most 2 hours (t3boat asks for
-// none; see `boat.rs`). This watchdog decides when the machine sleeps, so while it is up the
-// deadline is kept that far ahead: a long agent run is not cut off. With no deadline (a paid
-// plan) there is nothing to do.
-const TRIAL_TTL_SECS = 7200;
-const RENEW_EVERY_MS = 10 * 60_000;
-async function renewDeadline() {
-  if (phase === "stopping") return;
-  const out = await boat(["info", "self"], 20_000);
-  const line = out.trim().split("\n").reverse().find((l) => l.startsWith("{"));
-  const sandbox = JSON.parse(line ?? "{}").sandbox ?? {};
-  // Only the trial's own shape: a deadline from a TTL of at most 2 hours. A machine on a plan
-  // runs without one, and this must never add one there.
-  const ttl = sandbox.ttlSeconds;
-  if (!sandbox.archiveAfter || typeof ttl !== "number" || ttl > TRIAL_TTL_SECS) return;
-  await boat(["extend", "self", "--ttl", String(TRIAL_TTL_SECS)], 20_000);
-}
-async function renewLoop() {
-  await renewDeadline().catch((e) => log("renewing the trial's auto-stop failed", e.message));
-  setTimeout(renewLoop, RENEW_EVERY_MS);
-}
-renewLoop();

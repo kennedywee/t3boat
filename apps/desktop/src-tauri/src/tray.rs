@@ -21,7 +21,7 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
 const PANEL: &str = "panel";
-const COSTS_EVERY: Duration = Duration::from_secs(300);
+const ACCOUNT_EVERY: Duration = Duration::from_secs(300);
 /// macOS tints the black template icon to its menu bar; other trays show it as is, and their
 /// panels are often dark, so they get the app icon.
 const TRAY_ICON: &[u8] = if cfg!(target_os = "macos") {
@@ -43,10 +43,12 @@ struct Ui {
     windowed: AtomicBool,
     /// One `init` at a time: the startup check and "Check again" must not both build an App.
     init_lock: tokio::sync::Mutex<()>,
+    /// The state the panel was last sent.
+    sent: Mutex<Option<UiState>>,
 }
 
 /// Whether each coding agent has t3boat's MCP server; `None`: that agent is not installed.
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct McpStatus {
     claude_code: Option<bool>,
@@ -80,7 +82,7 @@ struct SetupState {
     sign_in_code: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Account {
     identifier: Option<String>,
@@ -88,7 +90,7 @@ struct Account {
 }
 
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct UiState {
     setup: Setup,
@@ -103,7 +105,7 @@ struct UiState {
     github_uploads: GithubUploadsView,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct GithubUploadsView {
     connected: bool,
@@ -143,10 +145,25 @@ impl Ui {
     }
 }
 
+/// Sends the panel the state if it changed. A hidden panel gets it as it opens.
 fn emit_state(handle: &AppHandle) {
-    let state = handle.state::<Ui>().state();
+    let shown = handle.get_webview_window(PANEL).is_some_and(|p| p.is_visible().unwrap_or(false));
+    send_state(handle, shown);
+}
+
+fn send_state(handle: &AppHandle, to_panel: bool) {
+    let ui = handle.state::<Ui>();
+    let state = {
+        // Built under the lock: a concurrent call can't send an older state last.
+        let mut sent = ui.sent.lock().unwrap();
+        let state = ui.state();
+        if to_panel && sent.as_ref() != Some(&state) {
+            let _ = handle.emit("state", &state);
+            *sent = Some(state.clone());
+        }
+        state
+    };
     update_tray(handle, &state);
-    let _ = handle.emit("state", state);
 }
 
 #[cfg_attr(target_os = "linux", allow(unused_variables))]
@@ -227,13 +244,12 @@ async fn events(handle: AppHandle, app: Arc<App>, mut rx: tokio::sync::mpsc::Unb
     }
 }
 
-/// Costs and the account change slowly; refreshed on a timer.
+/// The account changes slowly; refreshed on a timer.
 async fn background(handle: AppHandle, app: Arc<App>) {
     loop {
-        app.refresh_costs().await;
         refresh_account(&handle, &app.shared.boat).await;
         emit_state(&handle);
-        tokio::time::sleep(COSTS_EVERY).await;
+        tokio::time::sleep(ACCOUNT_EVERY).await;
     }
 }
 
@@ -275,7 +291,10 @@ fn open_panel(handle: &AppHandle, anchor: Option<Anchor>) {
     }
     show_focused(&panel);
     omarchy::release_size(&panel);
-    emit_state(handle);
+    send_state(handle, true);
+    if let Ok(app) = handle.state::<Ui>().app() {
+        app.want_fresh_costs();
+    }
     let handle = handle.clone();
     tauri::async_runtime::spawn(async move { refresh_mcp(&handle).await });
 }
@@ -422,7 +441,8 @@ fn panel_position(handle: &AppHandle, panel: &tauri::WebviewWindow, a: &Anchor) 
 type Res<T = ()> = Result<T, String>;
 
 fn err(e: anyhow::Error) -> String {
-    format!("{e:#}")
+    tracing::info!("command failed: {e:#}");
+    crate::boat::plain(&e)
 }
 
 #[tauri::command]
@@ -474,7 +494,7 @@ async fn adopt_machine(ui: State<'_, Ui>, id: String) -> Res {
 
 #[tauri::command]
 async fn wake_machine(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.ensure_awake().await.map_err(err)
+    ui.app()?.machine(&id).map_err(err)?.ensure_awake("the Wake now button").await.map_err(err)
 }
 
 #[tauri::command]
@@ -508,19 +528,36 @@ fn get_machine_details(ui: State<'_, Ui>, id: String) -> Res<app::MachineDetails
     ui.app()?.details(&id).map_err(err)
 }
 
-/// Signs an agent in on the machine through the vendor's own login in the browser.
+/// Signs an agent in on the machine through the vendor's own login in the browser. False when
+/// the user cancelled it.
 #[tauri::command]
-async fn sign_in_agent(ui: State<'_, Ui>, id: String, agent: String) -> Res {
-    let agent = crate::machine::signin::Agent::from_name(&agent)
-        .ok_or_else(|| format!("{agent} has to be signed in from T3 Code's settings"))?;
-    ui.app()?.machine(&id).map_err(err)?.sign_in(agent).await.map_err(err)
+async fn sign_in_agent(ui: State<'_, Ui>, id: String, instance_id: String) -> Res<bool> {
+    let agent = crate::machine::signin::Agent::from_instance(&instance_id)
+        .ok_or("this agent has to be signed in from T3 Code's settings")?;
+    finished(ui.app()?.machine(&id).map_err(err)?.sign_in(agent).await)
 }
 
 /// Turns on T3 Connect there; resolves once other devices can reach it, after the user signed in
-/// to their T3 account in the browser.
+/// to their T3 account in the browser. False when the user cancelled it.
 #[tauri::command]
-async fn turn_on_connect(ui: State<'_, Ui>, id: String) -> Res {
-    ui.app()?.machine(&id).map_err(err)?.turn_on_connect().await.map_err(err)
+async fn turn_on_connect(ui: State<'_, Ui>, id: String) -> Res<bool> {
+    finished(ui.app()?.machine(&id).map_err(err)?.turn_on_connect().await)
+}
+
+/// Ends the sign-in running there: its command resolves false.
+#[tauri::command]
+fn cancel_login(ui: State<'_, Ui>, id: String) -> Res {
+    ui.app()?.machine(&id).map_err(err)?.cancel_login();
+    Ok(())
+}
+
+/// A sign-in's outcome: done, or cancelled by the user.
+fn finished(result: anyhow::Result<()>) -> Res<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.is::<crate::machine::login::Cancelled>() => Ok(false),
+        Err(e) => Err(err(e)),
+    }
 }
 
 /// "Keep awake" for `minutes`; null: until stopped; 0 ends it.
@@ -726,6 +763,7 @@ pub fn run() {
             forward_ports,
             link_port,
             open_port,
+            cancel_login,
             get_machine_details,
             latest_thread,
             update_settings,
@@ -816,4 +854,46 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_changes_make_ui_state_unequal() {
+        let state = |ports_version| UiState {
+            setup: Setup::Ready,
+            setup_busy: false,
+            sign_in_code: None,
+            account: None,
+            machines: vec![MachineView {
+                id: "m1".into(),
+                name: "dev".into(),
+                size: "small".into(),
+                state: MachineState::Idle,
+                detail: "Idle".into(),
+                wake_error: None,
+                countdown: None,
+                paired: true,
+                agents: Vec::new(),
+                needs_sign_in: false,
+                login: None,
+                t3_version: "1.0".into(),
+                projects: Vec::new(),
+                keep_awake_until: None,
+                keep_awake_forever: false,
+                waiting: false,
+                connect: false,
+                ports_version,
+            }],
+            costs: Costs::default(),
+            settings: Settings::default(),
+            sizes: SIZES,
+            mcp: McpStatus::default(),
+            github_uploads: GithubUploadsView { connected: false, login: None, everything: false, code: None },
+        };
+        assert!(state(0) == state(0));
+        assert!(state(0) != state(1));
+    }
 }
