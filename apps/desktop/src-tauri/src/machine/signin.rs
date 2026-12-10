@@ -127,12 +127,12 @@ impl MachineRuntime {
 /// `script`'s own start and done lines, is the job's stderr when it fails; the address is never printed after it.
 fn login_script(agent: Agent) -> String {
     format!(
-        "d={LOGIN_DIR}; rm -rf $d; mkdir -p $d; mkfifo $d/url; \
-         printf '#!/bin/sh\\necho \"$1\" > {LOGIN_DIR}/url\\n' > $d/browser; chmod +x $d/browser; \
-         BROWSER=$d/browser script -qfec '{}' $d/log >/dev/null 2>&1 & cli=$!; \
-         exec 3<>$d/url; until read -r -t 1 -u 3 url; do kill -0 $cli 2>/dev/null || break; done; \
+        "d=$(mktemp -d {LOGIN_DIR}.XXXXXX) || exit 1; trap 'rm -rf \"$d\"' EXIT; mkfifo \"$d/url\"; \
+         printf '#!/bin/sh\\necho \"$1\" > \"%s/url\"\\n' \"$d\" > \"$d/browser\"; chmod +x \"$d/browser\"; \
+         BROWSER=\"$d/browser\" script -qfec '{}' \"$d/log\" >/dev/null 2>&1 & cli=$!; \
+         exec 3<>\"$d/url\"; until read -r -t 1 -u 3 url; do kill -0 $cli 2>/dev/null || break; done; \
          [ -n \"$url\" ] && echo \"$url\"; \
-         wait $cli || {{ tail -n 5 $d/log | sed 's/\\x1b\\[[0-9;?]*[A-Za-z]//g; s/\\r$//; s/.*\\r//; /^Script \\(started\\|done\\) on /d' >&2; exit 1; }}",
+         wait $cli || {{ tail -n 5 \"$d/log\" | sed 's/\\x1b\\[[0-9;?]*[A-Za-z]//g; s/\\r$//; s/.*\\r//; /^Script \\(started\\|done\\) on /d' >&2; exit 1; }}",
         agent.login()
     )
 }
@@ -148,7 +148,17 @@ fn callback_port(url: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{callback_port, needs_sign_in, Agent, AgentProvider};
+    use super::{callback_port, login_script, needs_sign_in, Agent, AgentProvider};
+
+    #[cfg(unix)]
+    #[test]
+    fn login_script_uses_unique_temp_dir_and_parses_in_bash() {
+        let script = login_script(Agent::Claude);
+        assert!(script.contains("mktemp -d /tmp/t3boat-login.XXXXXX"), "{script}");
+        assert!(!script.contains("rm -rf /tmp/t3boat-login;"), "{script}");
+        let status = std::process::Command::new("bash").args(["-n", "-c", &script]).status().unwrap();
+        assert!(status.success(), "bash -n failed on login_script");
+    }
 
     #[test]
     fn finds_the_local_callback_port() {
